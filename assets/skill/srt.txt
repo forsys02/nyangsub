@@ -1,0 +1,80 @@
+이름
+srt
+
+설명
+Translates YouTube transcripts or media (MP4/MP3/audio/video, 1-10+ files) into Korean SRT subtitles with speaker separation (separate cues, overlapping allowed) and single-line format (bilingual 2-line for English songs). Prevents sync drift in long media (>3 min) by splitting audio at natural silence boundaries into 2-3 minute chunks via ffmpeg, transcribing each short chunk via view_file, stitching with exact original-file split timestamps (avoiding MP3 encoder padding drift), and cross-checking final cues and speaker transitions against coarse and fine-grained acoustic VAD (ffmpeg silencedetect). Enforces max 3.5s per cue, sequential phrasing, micro-reactions, AI-dubbing punctuation integrity, and pure plain-text .srt upload to Google Drive (never docx/Google Docs) with KST (UTC+9) timestamps without emails. Use when typing /srt, providing YouTube URLs, or attaching media.
+
+요청사항
+# SRT Subtitle Generator
+
+Extracts YouTube transcripts or transcribes attached media files (MP3/MP4/audio/video, single or multiple) into accurately synced Korean `.srt` subtitles with speaker tags on the timecode line (`man1`, `woman1`, etc.), saves pure plain-text `.srt` files to Google Drive (`application/x-subrip`), and delivers view/download links in chat without sending emails.
+
+## When to Use
+
+  - When the user types `/srt <link>` or `srt <link>` with a YouTube URL.
+  - When the user attaches or uploads one or multiple media/audio/video files (e.g., MP4, MP3, WAV) and requests transcription (STT), Korean subtitle translation, and Google Drive export.
+  - When processing long media (interviews, podcasts, webinars > 3 minutes up to 1+ hours) where raw full-file transcription causes timestamp drift, head-loading, or bulk omissions.
+  - When processing English songs ($\le$ 10 minutes) for synced bilingual (English + Korean) subtitles.
+
+## Anti-Drift Audio Chunking & Real-VAD Architecture (CRITICAL for Attached Media)
+
+Long raw audio (> 3 minutes) fed in a single pass causes internal clock drift, timestamp hallucination, and head-loading omissions. Furthermore, `invoke_subagent` only accepts text and **cannot** listen to VM audio files. Follow this exact pipeline for attached media:
+
+1. **Extract Ground-Truth Speech & Fine Pause Intervals (Real VAD via `ffmpeg`)**:
+   - Locate the uploaded media in `user_uploaded_files/` inside the VM sandbox.
+   - If video (`.mp4`, etc.), extract audio or analyze directly with `ffmpeg`.
+   - Run coarse VAD (`silencedetect=noise=-35dB:d=0.4`) to extract **real speech intervals** (`vad_map.json`: `[start_sec, end_sec]`), and fine-grained VAD (`silencedetect=noise=-32dB:d=0.18`) to extract **brief breath/speaker-transition pauses** (`fine_vad.json`).
+2. **Silence-Boundary Chunking (2–3 Minute Chunks)**:
+   - For media > 3 minutes, use Python + `ffmpeg` + `vad_map.json` to split the audio at the **nearest natural silence gap around every 120–180 seconds** (never mid-word) into `artifacts/file_generation/ttl=63d/intermediate/chunk_000.mp3`, `chunk_001.mp3`, etc.
+   - Record each chunk's **exact original-file split timestamp** (`offset_ms = round(target_start_sec * 1000)`) in `chunks_meta.json`. **Never** compute `offset_ms` by summing `ffprobe` durations of re-encoded MP3 chunks (`libmp3lame`), because MP3 encoder padding (~50–60ms/chunk) accumulates into +1s+ sync drift on long files.
+3. **Chunk-by-Chunk Transcription via `view_file` (Main Agent)**:
+   - The **main agent** calls `view_file` on each short 2–3 minute `chunk_XXX.mp3` (which supports `audio` binary files) to transcribe and generate **chunk-local** SRT cues starting from `00:00:00,000`, maintaining global speaker ID consistency (`man1`, `woman1`, etc.) across chunks.
+   - *Subagent Rule*: Do **not** delegate raw audio listening to `invoke_subagent` (it cannot access parent VM audio). Use `invoke_subagent` only for text-level translation/polishing of already-timestamped cues or when processing YouTube transcripts.
+4. **Exact Offset Stitching & Real-Waveform QA Gate (Python)**:
+   - Add each chunk's exact original-file `offset_ms` (`round(target_start_sec * 1000)`) from `chunks_meta.json` to every cue's start/end timecode and renumber `1..N`.
+   - **Cross-Check vs. `vad_map.json` & `fine_vad.json`**: Verify via Python that:
+     - Every real speech interval ($\ge$ 2.0s) in `vad_map.json` has overlapping subtitle cues (no bulk omissions / speech without subtitles).
+     - No subtitle cue sits inside a real silence interval ($\ge$ 2.0s) or spans across an internal acoustic silence ($\ge$ 0.6s) in `fine_vad.json`.
+     - Every speaker transition (`tag_i != tag_{i+1}`) aligns with a nearby `fine_vad.json` pause boundary (flagging any cue where the previous speaker's text bleeds past a speaker change).
+     - No cue exceeds 3.5s duration, and all timecode speaker tags and punctuation rules pass.
+   - If any chunk fails VAD or speaker-boundary checks, re-inspect only that `chunk_XXX.mp3` via `view_file`, fix it, and re-validate before Drive upload.
+
+## Subtitle Cue & Formatting Rules (CRITICAL)
+
+### 1. Speaker Tagging on Timecode Line & Strict Separation
+  - **Timecode-Line Speaker Tagging (`HH:MM:SS,mmm --> HH:MM:SS,mmm speaker_tag`)**:
+      - Append the speaker tag to the **end of the timecode line separated by a single space**.
+      - **Allowed Tags**: `man1`, `man2`, `man3`, `woman1`, `woman2`, `woman3`, `narrator`.
+      - **Global Consistency**: A speaker must keep the exact same tag across all chunks/entire video. Single-speaker media still requires the tag (e.g., `man1` or `woman1`) on every cue.
+  - **STRICT FORBIDDEN**: Never put speaker labels (`[남1]`, `[man1]`, `Speaker 1:`, `(여)`) inside the subtitle text lines. Text lines must contain **ONLY pure dialogue/lyrics**.
+  - **Separate Cue per Speaker & Overlapping Allowed**: Never merge two speakers into one cue. When speakers talk simultaneously, create separate cues with overlapping timecodes.
+
+### 2. Long Speech Sync Drift & Time Compression Prevention
+  - **No Arithmetic Splitting & Acoustic Word-Onset Sync**: Never split a long utterance into equal math chunks (e.g., `3.0s / 3.0s / 3.0s`). Start each sub-cue at the **actual acoustic word-onset** of that clause.
+  - **Sequential Phrasing Translation (순차적 직독직해)**: Translate clauses in the **exact temporal order spoken** in the source audio. Never invert word order to pull end-of-sentence reasons/clauses to the front.
+  - **Pause Preservation**: Preserve 0.3s–0.8s breath/pause gaps between cues instead of chaining them back-to-back.
+  - **Full Turn-Span Coverage (No Head-Loading)**: Never compress a 30–60s utterance into 3–5 chained cues at the start of the turn. Maintain ~1 cue per 2.5–3.5s across the entire turn so the final cue ends within 1.5s of the speaker's actual stop time.
+
+### 3. Line Formatting Rules (Single-Line Default vs. English Song Bilingual 2-Line)
+  - **General Dialogue / Speech / Podcasts**: Default to **1 line per cue** (15–25 Korean chars).
+  - **Zero Sync Delay & Temporary 2–3 Line Overlap**: Never delay a new speaker's cue start time to let the previous cue finish its minimum exposure (~1.0–1.5s). Start the new cue on its exact acoustic onset and allow temporary 2–3 line overlap in players.
+  - **English Songs ($\le$ 10 min)**: Exactly **2 lines per cue** — Line 1: original English lyric; Line 2: natural Korean translation.
+
+### 4. Rhythm, Cadence & Max Duration
+  - **Max Duration Cap**: Strictly **$\le$ 3.5 seconds** per cue. Split longer sentences at commas/conjunctions/breath units into 1.5s–3.0s cues.
+  - **Micro-Reactions**: Preserve short interjections ("Right", "Yeah", "Mhm", "네", "맞아요") as independent 0.8s–1.5s cues.
+
+### 5. Punctuation Integrity for AI Dubbing
+  - **Sentence Terminators**: End complete sentences with `.`, `!`, or `?` so downstream AI dubbing applies proper sentence-end pauses (250–350ms).
+  - **Continuation Cues**: When a single sentence spans 2–3 split cues, end non-final intermediate cues with a comma `,` or connective ending—**never** a period `.`.
+  - **Standalone Micro-Reactions**: End independent reactions with `.`, `!`, or `?`.
+
+### 6. Pure Plain-Text .srt File Format & Naming Convention
+  - **Naming**:
+      - Attached Media: `{Original_Filename_Without_Extension}.srt` (preserve spaces and apostrophes `'` 100% verbatim; never replace `'` with `_`).
+      - YouTube Video: `[{Channel_Name}]_{Formatted_Title}.srt` (preserve `'` and `(YYYY)`).
+  - **No Google Docs / `.docx` Auto-Conversion**:
+      - Never use `docs_agent`, and **never** pass `mime_type='text/plain'` with `text_content` to `drive:create_file` (Drive auto-converts it to a Google Doc).
+      - Save UTF-8 plain text locally to `artifacts/file_generation/ttl=63d/output/{filename}.srt` with KST (UTC+9) modification timestamp, then upload via:
+        - `drive:create_file(mime_type='application/x-subrip', base64_content='file:///.../output/{filename}.srt', text_content='', title='{filename}.srt')`
+  - **Multi-File Batch**: Process each file individually (no ZIP) and deliver individual Google Drive View (`https://drive.google.com/file/d/{fileId}/view`) and direct download (`https://drive.google.com/uc?export=download&id={fileId}`) links in chat. Never send emails.

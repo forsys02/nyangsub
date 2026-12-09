@@ -1,0 +1,57 @@
+[package]
+name = "nyangsub"
+version = "0.6.1"
+description = "냥자막 - Gemini Spark 자막 스튜디오"
+authors = ["byus"]
+edition = "2021"
+rust-version = "1.77"
+default-run = "nyangsub"
+
+[lib]
+name = "nyangsub_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+# release 빌드에서 프론트엔드(dist)를 exe 에 내장한다. 없으면 devUrl(localhost:1420)을 열어
+# ERR_CONNECTION_REFUSED 에러 페이지가 뜬다.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "net", "io-util"] }
+anyhow = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+rand = "0.8"
+regex = "1"
+uuid = { version = "1", features = ["v4"] }
+encoding_rs = "0.8"
+axum = "0.7"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+tower = "0.5"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
+notify = "7"
+dirs = "5"
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+ureq = { version = "2", features = ["json"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

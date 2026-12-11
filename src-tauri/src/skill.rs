@@ -112,6 +112,10 @@ pub struct SkillInfo {
     pub installed_hash: Option<String>,
     pub status: String,
     pub changed: bool,
+    pub local_updated_at: Option<String>,
+    pub installed_at: Option<String>,
+    /// "same" | "local" | "installed" | "unknown"
+    pub newer_side: String,
 }
 
 #[tauri::command]
@@ -121,8 +125,36 @@ pub fn skill_preview(db: State<'_, Db>, paths: State<'_, Paths>) -> Result<Skill
     let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let doc = SkillDoc::parse(&raw).map_err(|e| e.to_string())?;
     let hash = doc.hash();
-    let (installed_hash, status) = db.get_skill_state(account_id).map_err(|e| e.to_string())?;
+    let (installed_hash, status, installed_at_raw) =
+        db.get_skill_state_at(account_id).map_err(|e| e.to_string())?;
     let changed = installed_hash.as_deref() != Some(hash.as_str());
+
+    let local_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let local_utc: Option<chrono::DateTime<chrono::Utc>> = local_mtime.map(Into::into);
+    let installed_utc: Option<chrono::DateTime<chrono::Utc>> = installed_at_raw
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+
+    let fmt_local = |dt: chrono::DateTime<chrono::Utc>| {
+        dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()
+    };
+    let local_updated_at = local_utc.map(fmt_local);
+    let installed_at = installed_utc.map(fmt_local);
+
+    let newer_side = if !changed {
+        "same".to_string()
+    } else if installed_hash.is_none() {
+        "local".to_string()
+    } else {
+        match (local_utc, installed_utc) {
+            (Some(l), Some(i)) if l > i => "local".to_string(),
+            (Some(l), Some(i)) if i > l => "installed".to_string(),
+            (Some(_), None) => "local".to_string(),
+            _ => "unknown".to_string(),
+        }
+    };
+
     Ok(SkillInfo {
         hash,
         name: doc.name,
@@ -131,6 +163,9 @@ pub fn skill_preview(db: State<'_, Db>, paths: State<'_, Paths>) -> Result<Skill
         installed_hash,
         status,
         changed,
+        local_updated_at,
+        installed_at,
+        newer_side,
     })
 }
 

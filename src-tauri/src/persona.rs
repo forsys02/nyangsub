@@ -1879,7 +1879,7 @@ async fn send_impl(
             "파일·쉘·PC 생활 제어(볼륨/미디어/앱 열기/클립보드/알림/팟플/냥자막 큐)와 장기 기억 저장이 열려 있어."
         };
         format!(
-            "\n[PC 기능 · MCP (@mcpsrt)]\n- {cua_note}\n- PC 제어(앱 실행·볼륨·파일·알림·자막 추가·기억 저장) 요청이면 직접 도구를 실행하고, 원하면 `persona_send_reply(session_id=\"{session_id}\", content=\"...\")`로 SQLite에 바로 답장을 남겨도 좋아.\n- 파워포인트(PPT/PPTX) 작성 요청은 깨지기 쉬운 GUI 클릭 대신 `pc_make_pptx` 도구로 슬라이드(제목·글머리·하트 도형)를 직접 만들어 열어줘.\n- 도구를 쓰더라도 절대 딱딱한 AI 어시스턴트 말투로 돌아가지 말고 끝까지 '{name}'의 성격과 말투로, 사용자의 마지막 요청에 구체적으로 답해!",
+            "\n[PC 기능 · MCP (@mcpsrt)]\n- {cua_note}\n- PC 제어(앱 실행·창/프로세스·볼륨·파일 정리/휴지통·웹페이지 읽기·미디어 추출/GIF·알림·자막 추가/수신/검수·기억 저장) 요청이면 전용 MCP 도구(`web_fetch`, `pc_window_process`, `pc_file_ops`, `media_toolkit`, `nyangsub_control` 등)를 직접 실행하고, 원하면 `persona_send_reply(session_id=\"{session_id}\", content=\"...\")`로 SQLite에 바로 답장을 남겨도 좋아.\n- 보고서·표(HTML/Excel CSV/Markdown) 요청은 `pc_make_report`, 파워포인트(PPTX) 요청은 `pc_make_pptx` 도구로 직접 만들어 열어줘.\n- 도구를 쓰더라도 절대 딱딱한 AI 어시스턴트 말투로 돌아가지 말고 끝까지 '{name}'의 성격과 말투로, 사용자의 마지막 요청에 구체적으로 답해!",
             name = session.persona_name,
             session_id = session_id
         )

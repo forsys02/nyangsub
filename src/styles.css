@@ -1652,19 +1652,34 @@ details summary:hover {
 
 .guide-kv {
   display: grid;
-  grid-template-columns: 128px 1fr;
-  gap: 7px 12px;
+  grid-template-columns: 164px 1fr;
+  gap: 0;
   font-size: 14px;
-  line-height: 1.5;
+  line-height: 1.55;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  overflow: hidden;
 }
 
 .guide-kv .k {
   color: var(--text);
   font-weight: 600;
+  background: var(--tint-a);
+  padding: 9px 14px;
+  border-right: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: flex-start;
 }
 
 .guide-kv .v {
   color: var(--text-secondary);
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.guide-kv > :nth-last-child(-n + 2) {
+  border-bottom: none;
 }
 
 .guide-code {

@@ -1,8 +1,9 @@
-//! Rust 네이티브 MCP PC 관리 · 페르소나 · 생활 서비스 통합 도구 25종.
-//! - 파일: view_file, write_to_file, replace_file_content, list_dir, find_by_name, grep_search
+//! Rust 네이티브 MCP PC 관리 · 페르소나 · 생활 서비스 통합 도구 31종.
+//! - 파일: view_file, write_to_file, replace_file_content, list_dir, find_by_name, grep_search, pc_file_ops
 //! - 쉘/Git: run_command, git_status, git_diff, git_commit, git_push
-//! - 정보/앱: get_workspace_info, get_srt_app_status (get_nyangsub_status 별칭), nyangsub_control
-//! - PC 생활 서비스: pc_capture_screen, pc_get_active_context, pc_system_info, pc_media_control, pc_open, pc_clipboard, pc_notify
+//! - 웹/정보/앱: web_fetch, get_workspace_info, get_srt_app_status (get_nyangsub_status 별칭), nyangsub_control
+//! - PC 생활 서비스: pc_capture_screen, pc_get_active_context, pc_system_info, pc_window_process, pc_media_control, pc_open, pc_clipboard, pc_notify
+//! - 미디어/문서: media_toolkit, pc_make_pptx, pc_make_report
 //! - 페르소나: persona_get_context, persona_send_reply, persona_memory_save, persona_memory_list
 
 use std::path::{Path, PathBuf};
@@ -308,16 +309,17 @@ pub fn tools_registry() -> Vec<Value> {
         }),
         json!({
             "name": "nyangsub_control",
-            "description": "냥자막(NyangSub) 자막 스튜디오의 작업 큐를 조회·추가·시작합니다 (list_jobs, add_file, add_youtube, add_potplayer, start_job, usage).",
+            "description": "냥자막(NyangSub) 자막 스튜디오의 작업 큐·수신·VAD 검수·팟플레이어를 제어합니다 (list_jobs, add_file, add_youtube, add_potplayer, start_job, harvest, review_srt, potplayer_current, usage).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list_jobs", "add_file", "add_youtube", "add_potplayer", "start_job", "usage"],
+                        "enum": ["list_jobs", "add_file", "add_youtube", "add_potplayer", "start_job", "harvest", "review_srt", "potplayer_current", "usage"],
                         "description": "실행할 냥자막 제어 동작"
                     },
-                    "path": {"type": "string", "description": "add_file 일 때 파일/폴더 경로"},
+                    "path": {"type": "string", "description": "add_file 일 때 파일/폴더 경로, review_srt 일 때 .srt 파일 경로"},
+                    "media_path": {"type": "string", "description": "review_srt 일 때 대조할 원본 영상/음원 경로 (생략 시 같은 이름 미디어 자동 탐색)"},
                     "url": {"type": "string", "description": "add_youtube 일 때 유튜브 링크 또는 영상 ID"},
                     "job_id": {"type": "integer", "description": "start_job 일 때 작업 ID"}
                 },
@@ -348,6 +350,116 @@ pub fn tools_registry() -> Vec<Value> {
                     }
                 },
                 "required": ["slides"]
+            }
+        }),
+        json!({
+            "name": "web_fetch",
+            "description": "공개 웹 페이지(http/https URL)의 제목과 본문 텍스트를 HTML 태그를 정리해 빠르게 읽어옵니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "가져올 공개 웹 URL (http:// 또는 https://)"},
+                    "max_chars": {"type": "integer", "description": "반환할 최대 글자 수 (기본 12000, 최대 40000)"},
+                    "raw": {"type": "boolean", "description": "true 면 HTML/원문 그대로 반환 (기본: false)"}
+                },
+                "required": ["url"]
+            }
+        }),
+        json!({
+            "name": "pc_window_process",
+            "description": "Windows 창 제어(목록·전면활성화·최소화·최대화·닫기) 및 실행 중 프로세스 조회·종료를 수행합니다 (CUA OFF 에서도 동작).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list_windows", "focus_window", "minimize_window", "maximize_window", "close_window", "list_processes", "kill_process"],
+                        "description": "실행할 창/프로세스 동작"
+                    },
+                    "query": {"type": "string", "description": "창 제목 또는 프로세스 이름 부분 일치 검색어"},
+                    "pid": {"type": "integer", "description": "대상 프로세스 ID (정확 지정)"},
+                    "top_n": {"type": "integer", "description": "list_processes 상위 개수 (기본 20, 최대 60)"},
+                    "sort_by": {"type": "string", "enum": ["memory", "cpu"], "description": "list_processes 정렬 기준 (기본: memory)"}
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "pc_file_ops",
+            "description": "바이너리 파일·폴더의 복사, 이동, 이름 변경, 폴더 생성, 휴지통 안전 삭제, 메타데이터 조회를 수행합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["copy", "move", "rename", "mkdir", "trash", "info"],
+                        "description": "수행할 파일/폴더 작업 (trash 는 영구 삭제가 아닌 Windows 휴지통 이동)"
+                    },
+                    "source": {"type": "string", "description": "대상 원본 파일/폴더 경로"},
+                    "destination": {"type": "string", "description": "copy/move/rename 의 대상 경로 또는 새 이름"},
+                    "overwrite": {"type": "boolean", "description": "대상이 이미 있을 때 덮어쓸지 여부 (기본: false)"}
+                },
+                "required": ["action", "source"]
+            }
+        }),
+        json!({
+            "name": "media_toolkit",
+            "description": "내장 ffmpeg/ffprobe 로 영상·음원 메타데이터 조회, MP3 음원 추출, 무손실 구간 자르기, 고화질 GIF 변환을 수행합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["info", "extract_audio", "trim", "to_gif"],
+                        "description": "수행할 미디어 작업"
+                    },
+                    "input_path": {"type": "string", "description": "원본 영상/음원 파일 경로"},
+                    "output_path": {"type": "string", "description": "결과 저장 경로 (생략 시 원본 옆에 자동 생성)"},
+                    "start": {"type": "string", "description": "시작 시각 (예: '00:01:20' 또는 '80')"},
+                    "duration": {"type": "string", "description": "길이 (예: '15' 또는 '00:00:30')"},
+                    "fps": {"type": "integer", "description": "to_gif 초당 프레임 (기본 12, 범위 4~30)"},
+                    "width": {"type": "integer", "description": "to_gif 가로 폭 픽셀 (기본 640, 범위 160~1280)"}
+                },
+                "required": ["action", "input_path"]
+            }
+        }),
+        json!({
+            "name": "pc_make_report",
+            "description": "Python 등 외부 의존성 없이 순수 네이티브로 HTML 보고서, Excel 호환 CSV(UTF-8 BOM), 또는 Markdown 문서를 생성하고 바로 열어줍니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "format": {
+                        "type": "string",
+                        "enum": ["html", "csv", "md"],
+                        "description": "생성 형식: html(보고서, 기본) | csv(Excel 호환 표) | md(마크다운)"
+                    },
+                    "title": {"type": "string", "description": "문서 제목"},
+                    "summary": {"type": "string", "description": "상단 요약 문단 (선택)"},
+                    "sections": {
+                        "type": "array",
+                        "description": "본문 섹션 목록 (선택)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "heading": {"type": "string"},
+                                "body": {"type": "string"},
+                                "bullets": {"type": "array", "items": {"type": "string"}}
+                            }
+                        }
+                    },
+                    "table": {
+                        "type": "object",
+                        "description": "표 데이터 (csv 형식일 때 필수, html/md 에서는 선택)",
+                        "properties": {
+                            "headers": {"type": "array", "items": {"type": "string"}},
+                            "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}
+                        }
+                    },
+                    "file_path": {"type": "string", "description": "저장 경로 (생략 시 바탕화면에 자동 저장)"},
+                    "open_after": {"type": "boolean", "description": "생성 후 기본 앱(브라우저/Excel 등)으로 바로 열기 (기본: true)"}
+                },
+                "required": ["title"]
             }
         }),
     ]
@@ -383,6 +495,11 @@ pub fn is_base_tool(name: &str) -> bool {
             | "pc_notify"
             | "nyangsub_control"
             | "pc_make_pptx"
+            | "web_fetch"
+            | "pc_window_process"
+            | "pc_file_ops"
+            | "media_toolkit"
+            | "pc_make_report"
     )
 }
 
@@ -645,6 +762,11 @@ pub async fn execute_tool(
         "pc_notify" => tool_pc_notify(args, app.cloned()).await,
         "nyangsub_control" => tool_nyangsub_control(args, paths, db, app).await,
         "pc_make_pptx" => tool_pc_make_pptx(args, workspace, paths).await,
+        "web_fetch" => tool_web_fetch(args).await,
+        "pc_window_process" => tool_pc_window_process(args).await,
+        "pc_file_ops" => tool_pc_file_ops(args, workspace).await,
+        "media_toolkit" => tool_media_toolkit(args, workspace, paths).await,
+        "pc_make_report" => tool_pc_make_report(args, workspace).await,
         _ => err_text(format!("알 수 없는 도구 이름입니다: {tool_name}")),
     }
 }
@@ -1946,6 +2068,70 @@ async fn tool_nyangsub_control(
                 Err(e) => err_text(format!("작업 시작 전환 실패: {e}")),
             }
         }
+        "harvest" => {
+            let summary = crate::harvest::harvest_impl(&db, paths, None, false).await;
+            if let Some(a) = app {
+                let _ = a.emit("queue-changed", ());
+            }
+            ok_text(serde_json::to_string_pretty(&summary).unwrap_or_default())
+        }
+        "potplayer_current" => {
+            let cur = tokio::task::spawn_blocking(crate::potplayer::potplayer_current)
+                .await
+                .ok()
+                .and_then(Result::ok);
+            match cur {
+                Some(file) => ok_text(json!({ "playing": true, "file": file }).to_string()),
+                None => ok_text(json!({ "playing": false, "file": null }).to_string()),
+            }
+        }
+        "review_srt" => {
+            let srt_raw = args.get("path").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            if srt_raw.is_empty() {
+                return err_text("review_srt 에는 path(.srt 경로)가 필요합니다.".into());
+            }
+            let srt_path = PathBuf::from(srt_raw);
+            if !srt_path.is_file() {
+                return err_text(format!("SRT 파일을 찾을 수 없습니다: {}", srt_path.display()));
+            }
+            let media_path = if let Some(m) = args.get("media_path").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                PathBuf::from(m)
+            } else {
+                let stem = srt_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let clean_stem = stem.strip_suffix(".ko").unwrap_or(stem);
+                let dir = srt_path.parent().unwrap_or_else(|| Path::new("."));
+                let exts = ["mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v", "ts", "mp3", "m4a", "wav", "flac"];
+                let mut found = None;
+                for ext in exts {
+                    let cand = dir.join(format!("{clean_stem}.{ext}"));
+                    if cand.is_file() {
+                        found = Some(cand);
+                        break;
+                    }
+                }
+                match found {
+                    Some(p) => p,
+                    None => return err_text("원본 미디어 파일을 자동 탐색하지 못했습니다. media_path 를 지정해 주세요.".into()),
+                }
+            };
+            let text = match std::fs::read_to_string(&srt_path) {
+                Ok(t) => t,
+                Err(e) => return err_text(format!("SRT 읽기 실패: {e}")),
+            };
+            let duration = crate::ingest::probe_duration(&paths.ffprobe(), &media_path)
+                .await
+                .unwrap_or(0.0);
+            let speech = crate::review::detect_speech(&paths.ffmpeg(), &media_path, duration).await;
+            let report = crate::review::review(&text, &speech, duration);
+            ok_text(
+                serde_json::to_string_pretty(&json!({
+                    "srt": srt_path.to_string_lossy(),
+                    "media": media_path.to_string_lossy(),
+                    "report": report,
+                }))
+                .unwrap_or_default(),
+            )
+        }
         other => err_text(format!("알 수 없는 nyangsub_control action: {other}")),
     }
 }
@@ -2103,10 +2289,837 @@ print("SAVED:", out)
             )
         }
         Ok(Ok(o)) => err_text(format!(
-            "PPTX 생성 실패: {}",
+            "PPTX 생성 실패 (python-pptx 미설치 시 pc_make_report(format='html') 사용 권장): {}",
             decode_console_bytes(&o.stderr).trim()
         )),
-        Ok(Err(e)) => err_text(format!("python 실행 실패: {e}")),
+        Ok(Err(e)) => err_text(format!(
+            "python 실행 실패 (Python 미설치 PC에서는 pc_make_report 도구를 사용하세요): {e}"
+        )),
         Err(_) => err_text("PPTX 생성 시간 초과 (60초)".into()),
     }
+}
+
+/// 1) 공개 웹 페이지(http/https) 읽기 — HTML 태그·스크립트 제거 후 제목과 본문 텍스트 반환
+async fn tool_web_fetch(args: &Value) -> Value {
+    let url_str = args
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if !(url_str.starts_with("http://") || url_str.starts_with("https://")) {
+        return err_text("url 은 http:// 또는 https:// 로 시작해야 합니다.".into());
+    }
+    // 기본 SSRF 차단 (로컬호스트·메타데이터·사설 대역 차단, 외부 크레이트 없이 직접 호스트 추출)
+    let after_scheme = url_str
+        .strip_prefix("https://")
+        .or_else(|| url_str.strip_prefix("http://"))
+        .unwrap_or("");
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return err_text("유효한 URL 형식이 아닙니다.".into());
+    }
+    let h = host.to_ascii_lowercase();
+    let is_private_172 = h
+        .strip_prefix("172.")
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|oct| oct.parse::<u8>().ok())
+        .map(|n| (16..=31).contains(&n))
+        .unwrap_or(false);
+    let blocked = h == "localhost"
+        || h == "0.0.0.0"
+        || h == "::1"
+        || h.starts_with("127.")
+        || h.starts_with("169.254.")
+        || h.starts_with("10.")
+        || h.starts_with("192.168.")
+        || is_private_172
+        || h.ends_with(".local");
+    if blocked {
+        return err_text(format!("보안상 로컬/내부 네트워크 주소는 web_fetch 로 조회할 수 없습니다: {host}"));
+    }
+
+    let max_chars = args
+        .get("max_chars")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(12_000)
+        .clamp(500, 40_000) as usize;
+    let raw_mode = args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    tokio::task::spawn_blocking(move || {
+        let resp = match ureq::get(&url_str)
+            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NyangSub-MCP/1.0")
+            .set("Accept", "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.8")
+            .timeout(Duration::from_secs(15))
+            .call()
+        {
+            Ok(r) => r,
+            Err(e) => return err_text(format!("웹 요청 실패: {e}")),
+        };
+        let status = resp.status();
+        let content_type = resp.content_type().to_string();
+        let final_url = resp.get_url().to_string();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut reader = std::io::Read::take(resp.into_reader(), 1_500_000);
+        if let Err(e) = std::io::Read::read_to_end(&mut reader, &mut buf) {
+            return err_text(format!("응답 본문 읽기 실패: {e}"));
+        }
+        let (body_str, _) = decode_bytes(&buf);
+
+        let is_html = content_type.to_ascii_lowercase().contains("html")
+            || body_str.trim_start().starts_with("<!")
+            || body_str.to_ascii_lowercase().contains("<html");
+
+        let (title, cleaned) = if raw_mode || !is_html {
+            (String::new(), body_str)
+        } else {
+            extract_html_readable(&body_str)
+        };
+
+        let mut truncated = false;
+        let out_text: String = if cleaned.chars().count() > max_chars {
+            truncated = true;
+            cleaned.chars().take(max_chars).collect()
+        } else {
+            cleaned
+        };
+
+        ok_text(
+            serde_json::to_string_pretty(&json!({
+                "status": status,
+                "url": final_url,
+                "content_type": content_type,
+                "title": title,
+                "truncated": truncated,
+                "text": out_text,
+            }))
+            .unwrap_or_default(),
+        )
+    })
+    .await
+    .unwrap_or_else(|e| err_text(format!("web_fetch 실행 오류: {e}")))
+}
+
+fn extract_html_readable(html: &str) -> (String, String) {
+    let title = RegexBuilder::new(r"(?is)<title[^>]*>(.*?)</title>")
+        .build()
+        .ok()
+        .and_then(|re| re.captures(html))
+        .and_then(|c| c.get(1))
+        .map(|m| decode_html_entities(m.as_str()).trim().to_string())
+        .unwrap_or_default();
+
+    let mut s = html.to_string();
+    for pat in [
+        r"(?is)<script[^>]*>.*?</script>",
+        r"(?is)<style[^>]*>.*?</style>",
+        r"(?is)<noscript[^>]*>.*?</noscript>",
+        r"(?is)<svg[^>]*>.*?</svg>",
+        r"(?is)<!--.*?-->",
+    ] {
+        if let Ok(re) = RegexBuilder::new(pat).build() {
+            s = re.replace_all(&s, " ").into_owned();
+        }
+    }
+    if let Ok(re_block) = RegexBuilder::new(r"(?i)</?(p|div|br|li|tr|h[1-6]|section|article|header|footer|blockquote|pre)[^>]*>").build() {
+        s = re_block.replace_all(&s, "\n").into_owned();
+    }
+    if let Ok(re_tag) = RegexBuilder::new(r"(?is)<[^>]+>").build() {
+        s = re_tag.replace_all(&s, " ").into_owned();
+    }
+    s = decode_html_entities(&s);
+
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in s.lines() {
+        let collapsed: String = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            lines.push(collapsed);
+        }
+    }
+    (title, lines.join("\n"))
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+/// 2) Windows 창 제어 & 프로세스 조회/종료 (CUA OFF 상태에서도 동작)
+async fn tool_pc_window_process(args: &Value) -> Value {
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let pid = args.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
+    let top_n = args.get("top_n").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 60);
+    let sort_by = args.get("sort_by").and_then(|v| v.as_str()).unwrap_or("memory");
+
+    if action == "kill_process" {
+        let protected = [
+            "system", "idle", "smss", "csrss", "wininit", "winlogon", "services", "lsass", "dwm",
+            "explorer", "svchost", "registry", "memory compression",
+        ];
+        let ql = query.to_ascii_lowercase().trim_end_matches(".exe").to_string();
+        if !ql.is_empty() && protected.contains(&ql.as_str()) {
+            return err_text(format!("보호된 Windows 핵심 시스템 프로세스는 종료할 수 없습니다: {query}"));
+        }
+        if pid <= 0 && query.is_empty() {
+            return err_text("kill_process 에는 pid 또는 query(프로세스 이름)가 필요합니다.".into());
+        }
+    }
+
+    let q_escaped = query.replace('\'', "''");
+    let ps = match action {
+        "list_windows" => format!(
+            r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$q = '{q_escaped}'
+$list = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }} | ForEach-Object {{
+    [PSCustomObject]@{{ pid = $_.Id; process = $_.ProcessName; title = $_.MainWindowTitle; ram_mb = [Math]::Round($_.WorkingSet64 / 1MB, 1) }}
+}}
+if ($q) {{ $list = $list | Where-Object {{ $_.title -like "*$q*" -or $_.process -like "*$q*" }} }}
+@($list | Select-Object -First 40) | ConvertTo-Json -Depth 3"#
+        ),
+        "focus_window" | "minimize_window" | "maximize_window" | "close_window" => {
+            if pid <= 0 && query.is_empty() {
+                return err_text(format!("{action} 에는 query(창 제목/프로세스명) 또는 pid 가 필요합니다."));
+            }
+            let sw_code = match action {
+                "minimize_window" => 6,
+                "maximize_window" => 3,
+                _ => 9, // SW_RESTORE
+            };
+            format!(
+                r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class NsWinCtl {{
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+}}
+"@
+$targetPid = {pid}
+$q = '{q_escaped}'
+$act = '{action}'
+$p = $null
+if ($targetPid -gt 0) {{
+    $p = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+}} elseif ($q) {{
+    $p = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and ($_.MainWindowTitle -like "*$q*" -or $_.ProcessName -like "*$q*") }} | Select-Object -First 1
+}}
+if (-not $p -or $p.MainWindowHandle -eq 0) {{
+    @{{ ok = $false; error = "일치하는 창을 찾지 못했습니다." }} | ConvertTo-Json
+    exit 0
+}}
+$hwnd = $p.MainWindowHandle
+if ($act -eq 'close_window') {{
+    [void][NsWinCtl]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+}} elseif ($act -eq 'focus_window') {{
+    [void][NsWinCtl]::ShowWindow($hwnd, {sw_code})
+    [void][NsWinCtl]::SetForegroundWindow($hwnd)
+}} else {{
+    [void][NsWinCtl]::ShowWindow($hwnd, {sw_code})
+}}
+@{{ ok = $true; action = $act; pid = $p.Id; process = $p.ProcessName; title = $p.MainWindowTitle }} | ConvertTo-Json"#
+            )
+        }
+        "list_processes" => {
+            let sort_expr = if sort_by == "cpu" { "CPU" } else { "WorkingSet64" };
+            format!(
+                r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$q = '{q_escaped}'
+$procs = Get-Process
+if ($q) {{ $procs = $procs | Where-Object {{ $_.ProcessName -like "*$q*" -or $_.MainWindowTitle -like "*$q*" }} }}
+$res = $procs | Sort-Object {sort_expr} -Descending | Select-Object -First {top_n} | ForEach-Object {{
+    [PSCustomObject]@{{
+        pid = $_.Id
+        process = $_.ProcessName
+        ram_mb = [Math]::Round($_.WorkingSet64 / 1MB, 1)
+        cpu_sec = if ($_.CPU) {{ [Math]::Round($_.CPU, 1) }} else {{ 0 }}
+        title = $_.MainWindowTitle
+    }}
+}}
+@($res) | ConvertTo-Json -Depth 3"#
+            )
+        }
+        "kill_process" => format!(
+            r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$protected = @('system','idle','smss','csrss','wininit','winlogon','services','lsass','dwm','explorer','svchost','registry')
+$targetPid = {pid}
+$q = '{q_escaped}'
+$targets = @()
+if ($targetPid -gt 0) {{
+    $p = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+    if ($p) {{ $targets += $p }}
+}} elseif ($q) {{
+    $clean = $q -replace '\.exe$',''
+    $targets = @(Get-Process -Name $clean -ErrorAction SilentlyContinue)
+}}
+if ($targets.Count -eq 0) {{
+    @{{ ok = $false; error = "대상 프로세스를 찾지 못했습니다." }} | ConvertTo-Json
+    exit 0
+}}
+$killed = @()
+foreach ($t in $targets) {{
+    if ($protected -contains $t.ProcessName.ToLower()) {{
+        @{{ ok = $false; error = "보호된 시스템 프로세스는 종료할 수 없습니다: $($t.ProcessName)" }} | ConvertTo-Json
+        exit 0
+    }}
+    Stop-Process -Id $t.Id -Force -ErrorAction Stop
+    $killed += @{{ pid = $t.Id; process = $t.ProcessName }}
+}}
+@{{ ok = $true; killed = $killed }} | ConvertTo-Json -Depth 3"#
+        ),
+        other => return err_text(format!("지원하지 않는 pc_window_process action: {other}")),
+    };
+
+    let mut cmd = tokio::process::Command::new("powershell.exe");
+    crate::winproc::hide_console_tokio(&mut cmd);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => ok_text(decode_console_bytes(&out.stdout).trim().to_string()),
+        Ok(Ok(out)) => err_text(format!("창/프로세스 작업 실패: {}", decode_console_bytes(&out.stderr).trim())),
+        Ok(Err(e)) => err_text(format!("PowerShell 실행 실패: {e}")),
+        Err(_) => err_text("창/프로세스 작업 시간 초과 (10초)".into()),
+    }
+}
+
+fn is_dangerous_system_path(p: &Path) -> bool {
+    let norm = p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    if norm.len() <= 2 && norm.ends_with(':') {
+        return true; // C:, D: 드라이브 루트
+    }
+    let blocked_prefixes = [
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+        "c:\\programdata\\microsoft",
+    ];
+    blocked_prefixes
+        .iter()
+        .any(|b| norm == *b || norm.starts_with(&format!("{b}\\")))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, overwrite: bool) -> std::io::Result<usize> {
+    std::fs::create_dir_all(dst)?;
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let s_path = entry.path();
+        let d_path = dst.join(entry.file_name());
+        if s_path.is_dir() {
+            count += copy_dir_recursive(&s_path, &d_path, overwrite)?;
+        } else {
+            if d_path.exists() && !overwrite {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("대상 파일이 이미 존재합니다: {}", d_path.display()),
+                ));
+            }
+            std::fs::copy(&s_path, &d_path)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// 3) 파일·폴더 복사/이동/이름변경/생성/휴지통 안전 삭제/정보 조회
+async fn tool_pc_file_ops(args: &Value, workspace: &Path) -> Value {
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let src_raw = args.get("source").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    if src_raw.is_empty() {
+        return err_text("source 경로가 필요합니다.".into());
+    }
+    let src = resolve_path(Some(src_raw), workspace);
+    let dst_raw = args.get("destination").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    let overwrite = args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    match action {
+        "info" => {
+            if !src.exists() {
+                return err_text(format!("경로를 찾을 수 없습니다: {}", src.display()));
+            }
+            match std::fs::metadata(&src) {
+                Ok(m) => {
+                    let modified = m
+                        .modified()
+                        .ok()
+                        .map(|t| chrono::DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M:%S").to_string());
+                    ok_text(
+                        serde_json::to_string_pretty(&json!({
+                            "path": src.to_string_lossy(),
+                            "is_file": m.is_file(),
+                            "is_dir": m.is_dir(),
+                            "size_bytes": m.len(),
+                            "readonly": m.permissions().readonly(),
+                            "modified": modified,
+                        }))
+                        .unwrap_or_default(),
+                    )
+                }
+                Err(e) => err_text(format!("메타데이터 조회 실패: {e}")),
+            }
+        }
+        "mkdir" => match std::fs::create_dir_all(&src) {
+            Ok(()) => ok_text(json!({ "ok": true, "created": src.to_string_lossy() }).to_string()),
+            Err(e) => err_text(format!("폴더 생성 실패: {e}")),
+        },
+        "copy" | "move" | "rename" => {
+            if !src.exists() {
+                return err_text(format!("원본을 찾을 수 없습니다: {}", src.display()));
+            }
+            if dst_raw.is_empty() {
+                return err_text(format!("{action} 에는 destination 이 필요합니다."));
+            }
+            let dst = if action == "rename" && !dst_raw.contains('\\') && !dst_raw.contains('/') {
+                src.parent().unwrap_or(workspace).join(dst_raw)
+            } else {
+                resolve_path(Some(dst_raw), workspace)
+            };
+            if (action == "move" || action == "rename") && is_dangerous_system_path(&src) {
+                return err_text(format!("보안상 시스템 경로는 이동/이름변경할 수 없습니다: {}", src.display()));
+            }
+            if dst.exists() && !overwrite {
+                return err_text(format!("대상이 이미 존재합니다 (overwrite=true 로 덮어쓰기 가능): {}", dst.display()));
+            }
+            if let Some(parent) = dst.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    return err_text(format!("대상 폴더 생성 실패: {e}"));
+                }
+            }
+            let act_owned = action.to_string();
+            let src_c = src.clone();
+            let dst_c = dst.clone();
+            tokio::task::spawn_blocking(move || {
+                if act_owned == "copy" {
+                    if src_c.is_dir() {
+                        match copy_dir_recursive(&src_c, &dst_c, overwrite) {
+                            Ok(n) => ok_text(json!({ "ok": true, "action": "copy", "files_copied": n, "from": src_c.to_string_lossy(), "to": dst_c.to_string_lossy() }).to_string()),
+                            Err(e) => err_text(format!("폴더 복사 실패: {e}")),
+                        }
+                    } else {
+                        match std::fs::copy(&src_c, &dst_c) {
+                            Ok(bytes) => ok_text(json!({ "ok": true, "action": "copy", "bytes": bytes, "from": src_c.to_string_lossy(), "to": dst_c.to_string_lossy() }).to_string()),
+                            Err(e) => err_text(format!("파일 복사 실패: {e}")),
+                        }
+                    }
+                } else {
+                    if dst_c.exists() && overwrite {
+                        if dst_c.is_dir() {
+                            let _ = std::fs::remove_dir_all(&dst_c);
+                        } else {
+                            let _ = std::fs::remove_file(&dst_c);
+                        }
+                    }
+                    match std::fs::rename(&src_c, &dst_c) {
+                        Ok(()) => ok_text(json!({ "ok": true, "action": act_owned, "from": src_c.to_string_lossy(), "to": dst_c.to_string_lossy() }).to_string()),
+                        Err(_) => {
+                            // 다른 드라이브 간 이동(EXDEV): 복사 후 원본 삭제
+                            let res = if src_c.is_dir() {
+                                copy_dir_recursive(&src_c, &dst_c, overwrite)
+                                    .and_then(|_| std::fs::remove_dir_all(&src_c))
+                            } else {
+                                std::fs::copy(&src_c, &dst_c)
+                                    .and_then(|_| std::fs::remove_file(&src_c))
+                            };
+                            match res {
+                                Ok(()) => ok_text(json!({ "ok": true, "action": act_owned, "cross_drive": true, "from": src_c.to_string_lossy(), "to": dst_c.to_string_lossy() }).to_string()),
+                                Err(e) => err_text(format!("이동 실패: {e}")),
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|e| err_text(format!("파일 작업 오류: {e}")))
+        }
+        "trash" => {
+            if !src.exists() {
+                return err_text(format!("삭제할 대상을 찾을 수 없습니다: {}", src.display()));
+            }
+            if is_dangerous_system_path(&src) {
+                return err_text(format!("보안상 시스템 경로는 삭제할 수 없습니다: {}", src.display()));
+            }
+            let is_dir = src.is_dir();
+            let escaped = src.to_string_lossy().replace('\'', "''");
+            let ps = if is_dir {
+                format!(
+                    "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{escaped}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
+                )
+            } else {
+                format!(
+                    "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{escaped}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
+                )
+            };
+            let mut cmd = tokio::process::Command::new("powershell.exe");
+            crate::winproc::hide_console_tokio(&mut cmd);
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+                Ok(Ok(out)) if out.status.success() => ok_text(
+                    json!({ "ok": true, "action": "trash", "recycled": src.to_string_lossy() }).to_string(),
+                ),
+                Ok(Ok(out)) => err_text(format!("휴지통 이동 실패: {}", decode_console_bytes(&out.stderr).trim())),
+                Ok(Err(e)) => err_text(format!("PowerShell 실행 실패: {e}")),
+                Err(_) => err_text("휴지통 이동 시간 초과".into()),
+            }
+        }
+        other => err_text(format!("지원하지 않는 pc_file_ops action: {other}")),
+    }
+}
+
+/// 4) 내장 ffmpeg/ffprobe 기반 미디어 도구 (info / extract_audio / trim / to_gif)
+async fn tool_media_toolkit(args: &Value, workspace: &Path, paths: &Paths) -> Value {
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("info");
+    let inp_raw = args.get("input_path").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    if inp_raw.is_empty() {
+        return err_text("input_path 가 필요합니다.".into());
+    }
+    let inp = resolve_path(Some(inp_raw), workspace);
+    if !inp.is_file() {
+        return err_text(format!("미디어 파일을 찾을 수 없습니다: {}", inp.display()));
+    }
+
+    if action == "info" {
+        let ffprobe = paths.ffprobe();
+        let mut cmd = tokio::process::Command::new(&ffprobe);
+        crate::winproc::hide_console_tokio(&mut cmd);
+        cmd.args(["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams"])
+            .arg(&inp)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        return match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                let raw: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+                let fmt = raw.get("format");
+                let streams = raw.get("streams").and_then(|s| s.as_array());
+                let v_stream = streams.and_then(|arr| arr.iter().find(|s| s.get("codec_type").and_then(|v| v.as_str()) == Some("video")));
+                let a_stream = streams.and_then(|arr| arr.iter().find(|s| s.get("codec_type").and_then(|v| v.as_str()) == Some("audio")));
+                ok_text(
+                    serde_json::to_string_pretty(&json!({
+                        "file": inp.to_string_lossy(),
+                        "format": fmt.and_then(|f| f.get("format_name")),
+                        "duration_sec": fmt.and_then(|f| f.get("duration")).and_then(|d| d.as_str()).and_then(|s| s.parse::<f64>().ok()),
+                        "size_mb": fmt.and_then(|f| f.get("size")).and_then(|d| d.as_str()).and_then(|s| s.parse::<f64>().ok()).map(|b| (b / 1_048_576.0 * 10.0).round() / 10.0),
+                        "video": v_stream.map(|s| json!({
+                            "codec": s.get("codec_name"),
+                            "width": s.get("width"),
+                            "height": s.get("height"),
+                            "fps": s.get("r_frame_rate"),
+                        })),
+                        "audio": a_stream.map(|s| json!({
+                            "codec": s.get("codec_name"),
+                            "sample_rate": s.get("sample_rate"),
+                            "channels": s.get("channels"),
+                        })),
+                    }))
+                    .unwrap_or_default(),
+                )
+            }
+            Ok(Ok(out)) => err_text(format!("ffprobe 실패: {}", decode_console_bytes(&out.stderr).trim())),
+            Ok(Err(e)) => err_text(format!("ffprobe 실행 실패 ({}): {e}", ffprobe.display())),
+            Err(_) => err_text("ffprobe 시간 초과".into()),
+        };
+    }
+
+    let ffmpeg = paths.ffmpeg();
+    let stem = inp.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+    let orig_ext = inp.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    let parent = inp.parent().unwrap_or(workspace);
+
+    let out_path = if let Some(custom) = args.get("output_path").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        resolve_path(Some(custom), workspace)
+    } else {
+        match action {
+            "extract_audio" => parent.join(format!("{stem}.mp3")),
+            "trim" => parent.join(format!("{stem}_clip.{orig_ext}")),
+            "to_gif" => parent.join(format!("{stem}.gif")),
+            _ => return err_text(format!("지원하지 않는 media_toolkit action: {action}")),
+        }
+    };
+    if let Some(p) = out_path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+
+    let start = args.get("start").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let duration = args.get("duration").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+
+    let mut cmd = tokio::process::Command::new(&ffmpeg);
+    crate::winproc::hide_console_tokio(&mut cmd);
+    cmd.arg("-y");
+    if let Some(ss) = start {
+        cmd.args(["-ss", ss]);
+    }
+    cmd.arg("-i").arg(&inp);
+    if let Some(t) = duration {
+        cmd.args(["-t", t]);
+    }
+    match action {
+        "extract_audio" => {
+            cmd.args(["-vn", "-c:a", "libmp3lame", "-b:a", "192k"]);
+        }
+        "trim" => {
+            cmd.args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
+        }
+        "to_gif" => {
+            let fps = args.get("fps").and_then(|v| v.as_u64()).unwrap_or(12).clamp(4, 30);
+            let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(640).clamp(160, 1280);
+            let vf = format!("fps={fps},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse");
+            cmd.args(["-vf", &vf, "-loop", "0"]);
+        }
+        other => return err_text(format!("지원하지 않는 media_toolkit action: {other}")),
+    }
+    cmd.arg(&out_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    match tokio::time::timeout(Duration::from_secs(180), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let sz = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            ok_text(
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": action,
+                    "output_path": out_path.to_string_lossy(),
+                    "size_bytes": sz,
+                }))
+                .unwrap_or_default(),
+            )
+        }
+        Ok(Ok(out)) => {
+            let err_tail: String = decode_console_bytes(&out.stderr)
+                .lines()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            err_text(format!("ffmpeg 작업 실패: {err_tail}"))
+        }
+        Ok(Err(e)) => err_text(format!("ffmpeg 실행 실패 ({}): {e}", ffmpeg.display())),
+        Err(_) => err_text("ffmpeg 작업 시간 초과 (180초)".into()),
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// 5) 순수 Rust 0의존 HTML 보고서 / Excel 호환 CSV(UTF-8 BOM) / Markdown 생성기
+async fn tool_pc_make_report(args: &Value, workspace: &Path) -> Value {
+    let fmt = args
+        .get("format")
+        .and_then(|v| v.as_str())
+        .unwrap_or("html")
+        .to_ascii_lowercase();
+    if !matches!(fmt.as_str(), "html" | "csv" | "md") {
+        return err_text(format!("지원하지 않는 format 입니다 (html | csv | md): {fmt}"));
+    }
+    let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("리포트").trim();
+    let summary = args.get("summary").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let open_after = args.get("open_after").and_then(|v| v.as_bool()).unwrap_or(true);
+
+    let out_path = if let Some(fp) = args.get("file_path").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        resolve_path(Some(fp), workspace)
+    } else {
+        let desktop = dirs::desktop_dir().unwrap_or_else(|| workspace.to_path_buf());
+        let ts = Local::now().format("%Y%m%d_%H%M%S");
+        desktop.join(format!("report_{ts}.{fmt}"))
+    };
+    if let Some(parent) = out_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return err_text(format!("저장 폴더 생성 실패: {e}"));
+        }
+    }
+
+    let now_str = Local::now().format("%Y-%m-%d %H:%M").to_string();
+    let headers: Vec<String> = args
+        .get("table")
+        .and_then(|t| t.get("headers"))
+        .and_then(|h| h.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let rows: Vec<Vec<String>> = args
+        .get("table")
+        .and_then(|t| t.get("rows"))
+        .and_then(|r| r.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|row| {
+                    row.as_array().map(|cols| {
+                        cols.iter()
+                            .map(|c| c.as_str().map(str::to_string).unwrap_or_else(|| c.to_string()))
+                            .collect()
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let bytes: Vec<u8> = match fmt.as_str() {
+        "csv" => {
+            if headers.is_empty() && rows.is_empty() {
+                return err_text("csv 형식에는 table.headers 또는 table.rows 가 필요합니다.".into());
+            }
+            let mut out = String::from("\u{FEFF}"); // Excel 한글 호환 UTF-8 BOM
+            if !headers.is_empty() {
+                out.push_str(&headers.iter().map(|h| csv_escape(h)).collect::<Vec<_>>().join(","));
+                out.push_str("\r\n");
+            }
+            for row in &rows {
+                out.push_str(&row.iter().map(|c| csv_escape(c)).collect::<Vec<_>>().join(","));
+                out.push_str("\r\n");
+            }
+            out.into_bytes()
+        }
+        "md" => {
+            let mut out = format!("# {title}\n\n> 생성 시각: {now_str}\n\n");
+            if !summary.is_empty() {
+                out.push_str(summary);
+                out.push_str("\n\n");
+            }
+            if let Some(secs) = args.get("sections").and_then(|s| s.as_array()) {
+                for sec in secs {
+                    if let Some(h) = sec.get("heading").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        out.push_str(&format!("## {h}\n\n"));
+                    }
+                    if let Some(b) = sec.get("body").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        out.push_str(b);
+                        out.push_str("\n\n");
+                    }
+                    if let Some(bl) = sec.get("bullets").and_then(|v| v.as_array()) {
+                        for item in bl.iter().filter_map(|x| x.as_str()) {
+                            out.push_str(&format!("- {item}\n"));
+                        }
+                        out.push('\n');
+                    }
+                }
+            }
+            if !headers.is_empty() {
+                out.push_str(&format!("| {} |\n", headers.join(" | ")));
+                out.push_str(&format!("| {} |\n", headers.iter().map(|_| "---").collect::<Vec<_>>().join(" | ")));
+                for row in &rows {
+                    out.push_str(&format!("| {} |\n", row.join(" | ")));
+                }
+            }
+            out.into_bytes()
+        }
+        _ => {
+            let mut body_html = String::new();
+            if !summary.is_empty() {
+                body_html.push_str(&format!("<p class=\"summary\">{}</p>", html_escape(summary).replace('\n', "<br/>")));
+            }
+            if let Some(secs) = args.get("sections").and_then(|s| s.as_array()) {
+                for sec in secs {
+                    body_html.push_str("<section class=\"sec\">");
+                    if let Some(h) = sec.get("heading").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        body_html.push_str(&format!("<h2>{}</h2>", html_escape(h)));
+                    }
+                    if let Some(b) = sec.get("body").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        body_html.push_str(&format!("<p>{}</p>", html_escape(b).replace('\n', "<br/>")));
+                    }
+                    if let Some(bl) = sec.get("bullets").and_then(|v| v.as_array()) {
+                        body_html.push_str("<ul>");
+                        for item in bl.iter().filter_map(|x| x.as_str()) {
+                            body_html.push_str(&format!("<li>{}</li>", html_escape(item)));
+                        }
+                        body_html.push_str("</ul>");
+                    }
+                    body_html.push_str("</section>");
+                }
+            }
+            if !headers.is_empty() || !rows.is_empty() {
+                body_html.push_str("<div class=\"tbl-wrap\"><table>");
+                if !headers.is_empty() {
+                    body_html.push_str("<thead><tr>");
+                    for h in &headers {
+                        body_html.push_str(&format!("<th>{}</th>", html_escape(h)));
+                    }
+                    body_html.push_str("</tr></thead>");
+                }
+                body_html.push_str("<tbody>");
+                for row in &rows {
+                    body_html.push_str("<tr>");
+                    for cell in row {
+                        body_html.push_str(&format!("<td>{}</td>", html_escape(cell)));
+                    }
+                    body_html.push_str("</tr>");
+                }
+                body_html.push_str("</tbody></table></div>");
+            }
+            let doc = format!(
+                r#"<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{t}</title><style>
+body{{margin:0;padding:36px 20px;background:#f7f8fa;color:#1f2329;font-family:"Pretendard","Segoe UI","Malgun Gothic",sans-serif;line-height:1.65}}
+.wrap{{max-width:860px;margin:0 auto;background:#fff;border:1px solid #e6e8ec;border-radius:18px;padding:36px 40px;box-shadow:0 8px 30px rgba(15,23,42,.06)}}
+.head{{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;border-bottom:1px solid #eceef2;padding-bottom:18px;margin-bottom:24px}}
+h1{{margin:0;font-size:26px;letter-spacing:-.02em}} .meta{{font-size:12.5px;color:#76808f;margin-top:6px}}
+.print-btn{{border:1px solid #d9dde4;background:#fff;color:#1f2329;border-radius:999px;padding:7px 14px;font-size:13px;cursor:pointer}}
+.print-btn:hover{{background:#f2f4f7}}
+.summary{{background:#f5f7fb;border-left:3px solid #2f6fd8;padding:14px 18px;border-radius:10px;margin:0 0 22px;color:#2b3445}}
+.sec{{margin-bottom:22px}} .sec h2{{font-size:18px;margin:0 0 8px}} .sec p{{margin:0 0 10px;color:#394252}} .sec ul{{margin:6px 0 0;padding-left:20px;color:#394252}} .sec li{{margin:4px 0}}
+.tbl-wrap{{overflow-x:auto;margin-top:16px;border:1px solid #e6e8ec;border-radius:12px}}
+table{{width:100%;border-collapse:collapse;font-size:14px}} th,td{{padding:10px 14px;text-align:left;border-bottom:1px solid #eef0f4}}
+th{{background:#f7f8fa;font-weight:600;color:#2b3445}} tr:last-child td{{border-bottom:none}}
+@media print{{body{{background:#fff;padding:0}} .wrap{{box-shadow:none;border:none;padding:0}} .print-btn{{display:none}}}}
+</style></head><body><main class="wrap"><div class="head"><div><h1>{t}</h1><div class="meta">생성 시각: {now} · NyangSub</div></div><button class="print-btn" onclick="window.print()">인쇄 / PDF 저장</button></div>{body}</main></body></html>"#,
+                t = html_escape(title),
+                now = html_escape(&now_str),
+                body = body_html
+            );
+            doc.into_bytes()
+        }
+    };
+
+    if let Err(e) = std::fs::write(&out_path, &bytes) {
+        return err_text(format!("문서 저장 실패: {e}"));
+    }
+    if open_after {
+        let mut open_cmd = tokio::process::Command::new("cmd");
+        crate::winproc::hide_console_tokio(&mut open_cmd);
+        let _ = open_cmd
+            .args(["/C", "start", "", &out_path.to_string_lossy()])
+            .spawn();
+    }
+    ok_text(
+        serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "format": fmt,
+            "path": out_path.to_string_lossy(),
+            "bytes": bytes.len(),
+            "opened": open_after,
+        }))
+        .unwrap_or_default(),
+    )
 }

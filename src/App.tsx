@@ -178,6 +178,9 @@ interface SkillInfo {
   installed_hash: string | null;
   status: string;
   changed: boolean;
+  local_updated_at: string | null;
+  installed_at: string | null;
+  newer_side: "same" | "local" | "installed" | "unknown";
 }
 
 interface SkillVerify {
@@ -202,6 +205,20 @@ interface RcloneAccountStatus {
 interface SavedRcloneAccount {
   email: string | null;
   remote: string | null;
+}
+
+interface RcloneRemoteEntry {
+  name: string;
+  kind: string;
+  is_active: boolean;
+}
+
+interface RcloneConfigDetails {
+  conf_path: string;
+  active_remote: string;
+  expected_email: string;
+  entries: RcloneRemoteEntry[];
+  raw_conf: string;
 }
 
 interface YoutubeJobAdded {
@@ -409,6 +426,13 @@ export default function App() {
   // 저장된 구글 계정 변수값 (rclone 상태 진단 전에 즉시 표시)
   const [savedRclone, setSavedRclone] = useState<SavedRcloneAccount | null>(null);
   const [rcloneBusyMsg, setRcloneBusyMsg] = useState<string | null>(null);
+  const [rcloneModalOpen, setRcloneModalOpen] = useState(false);
+  const [rcloneModalTab, setRcloneModalTab] = useState<"list" | "conf">("list");
+  const [rcloneDetails, setRcloneDetails] = useState<RcloneConfigDetails | null>(null);
+  const [rcloneEditConf, setRcloneEditConf] = useState("");
+  const [rcloneEditEmail, setRcloneEditEmail] = useState("");
+  const [rcloneSaving, setRcloneSaving] = useState(false);
+  const [armedRcloneDel, setArmedRcloneDel] = useState<string | null>(null);
   const [review, setReview] = useState<ReviewReport | null>(null);
   const [alias, setAlias] = useState("");
   const [promptFile, setPromptFile] = useState("");
@@ -628,18 +652,19 @@ export default function App() {
     }
   }, [mcpBusy, mcpStatus?.external_owner, mcpStatus?.port, refreshMcpStatus, showToast]);
 
-  // 링크 모달 / 우클릭 메뉴 / 커맨드 팔레트: Esc 로 닫기
+  // 링크 모달 / rclone 모달 / 우클릭 메뉴 / 커맨드 팔레트: Esc 로 닫기
   useEffect(() => {
-    if (!linkModalOpen && !ctxMenu && !cmdOpen) return;
+    if (!linkModalOpen && !rcloneModalOpen && !ctxMenu && !cmdOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (ctxMenu) setCtxMenu(null);
       if (linkModalOpen) setLinkModalOpen(false);
+      if (rcloneModalOpen) setRcloneModalOpen(false);
       if (cmdOpen) setCmdOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [linkModalOpen, ctxMenu, cmdOpen]);
+  }, [linkModalOpen, rcloneModalOpen, ctxMenu, cmdOpen]);
 
   const loadEvents = useCallback(async () => {
     try {
@@ -721,15 +746,79 @@ export default function App() {
     }
   }, [showToast]);
 
+  const loadRcloneDetails = useCallback(async () => {
+    const d = await invoke<RcloneConfigDetails>("rclone_list_details");
+    setRcloneDetails(d);
+    setRcloneEditConf(d.raw_conf);
+    setRcloneEditEmail(d.expected_email);
+    setArmedRcloneDel(null);
+    return d;
+  }, []);
+
   const setupRclone = useCallback(async () => {
     try {
-      const msg = await invoke<string>("rclone_setup");
-      showToast(msg, "info");
+      await loadRcloneDetails();
+      setRcloneModalTab("list");
+      setRcloneModalOpen(true);
+    } catch (e) {
+      showToast(`계정 설정 불러오기 실패: ${String(e)}`, "error");
+    }
+  }, [loadRcloneDetails, showToast]);
+
+  const selectRcloneRemote = useCallback(
+    async (remoteName: string) => {
+      setRcloneSaving(true);
+      try {
+        const msg = await invoke<string>("rclone_select_remote", {
+          remoteName,
+          expectedEmail: null,
+        });
+        showToast(msg, "success");
+        await loadRcloneDetails();
+        await loadRcloneStatus();
+      } catch (e) {
+        showToast(`계정 전환 실패: ${String(e)}`, "error");
+      } finally {
+        setRcloneSaving(false);
+      }
+    },
+    [loadRcloneDetails, loadRcloneStatus, showToast]
+  );
+
+  const deleteRcloneRemote = useCallback(
+    async (remoteName: string) => {
+      setRcloneSaving(true);
+      try {
+        const msg = await invoke<string>("rclone_delete_remote", { remoteName });
+        showToast(msg, "info");
+        await loadRcloneDetails();
+        await loadRcloneStatus();
+      } catch (e) {
+        showToast(`삭제 실패: ${String(e)}`, "error");
+      } finally {
+        setRcloneSaving(false);
+      }
+    },
+    [loadRcloneDetails, loadRcloneStatus, showToast]
+  );
+
+  const saveRcloneConf = useCallback(async () => {
+    setRcloneSaving(true);
+    try {
+      const msg = await invoke<string>("rclone_save_conf", {
+        content: rcloneEditConf,
+        activeRemote: null,
+        expectedEmail: rcloneEditEmail,
+      });
+      showToast(msg, "success");
+      await loadRcloneDetails();
       await loadRcloneStatus();
     } catch (e) {
-      showToast(`계정 설정 실패: ${String(e)}`, "error");
+      showToast(`환경파일 저장 실패: ${String(e)}`, "error");
+    } finally {
+      setRcloneSaving(false);
     }
-  }, [loadRcloneStatus, showToast]);
+  }, [loadRcloneDetails, loadRcloneStatus, rcloneEditConf, rcloneEditEmail, showToast]);
 
   // rclone 진행 단계 백엔드 이벤트 수신 (브라우저 승인 후 동기화 단계 안내)
   useEffect(() => {
@@ -756,8 +845,11 @@ export default function App() {
     } finally {
       setRcloneBusyMsg(null);
       await loadRcloneStatus();
+      if (rcloneModalOpen) {
+        await loadRcloneDetails().catch(() => {});
+      }
     }
-  }, [loadRcloneStatus, showToast]);
+  }, [loadRcloneDetails, loadRcloneStatus, rcloneModalOpen, showToast]);
 
   useEffect(() => {
     if (tab === "accounts") {
@@ -1113,11 +1205,9 @@ export default function App() {
       }
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "w") {
         e.preventDefault();
-        void invoke("app_force_quit").catch(() => {
-          try {
-            void getCurrentWindow().close();
-          } catch {}
-        });
+        try {
+          void getCurrentWindow().close();
+        } catch {}
         return;
       }
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -1292,13 +1382,12 @@ export default function App() {
   const chromeModeNow: ChromeMode = chrome?.running
     ? ((chrome.mode as ChromeMode | undefined) ?? (chrome.visible ? "shown" : "hidden"))
     : chromeMode;
+  // [로그인 열기] 등으로 창만 임시 표시된 상태인지 여부 (기본 설정 chromeMode 는 그대로 유지)
+  const chromeTempOverride = Boolean(chrome?.running && chromeModeNow !== chromeMode);
 
-  // 3단 순환: 보이기 → 숨기기 → 잠수함(Alt+Tab에서도 안 잡힘) → 보이기
+  // 기본 설정 3단 순환: 보이기 → 숨기기 → 잠수함(Alt+Tab에서도 안 잡힘) → 보이기
   const toggleVisible = useCallback(async () => {
-    const cur = chrome?.running
-      ? ((chrome.mode as ChromeMode | undefined) ?? (chrome.visible ? "shown" : "hidden"))
-      : chromeMode;
-    const next: ChromeMode = cur === "shown" ? "hidden" : cur === "hidden" ? "submarine" : "shown";
+    const next: ChromeMode = chromeMode === "shown" ? "hidden" : chromeMode === "hidden" ? "submarine" : "shown";
     try {
       const applied = await invoke<string>("chrome_visibility_set", { mode: next });
       setChromeMode(applied as ChromeMode);
@@ -1309,15 +1398,31 @@ export default function App() {
         } catch {}
       }
       showToast(
-        `Chrome 창: ${CHROME_MODE_LABEL[applied as ChromeMode] ?? applied}${
-          applied === "submarine" ? " 모드 (Alt+Tab·작업 표시줄에서 숨김)" : " 모드"
+        `Chrome 기본 모드: ${CHROME_MODE_LABEL[applied as ChromeMode] ?? applied}${
+          applied === "submarine" ? " (Alt+Tab·작업 표시줄에서 숨김)" : ""
         }`,
         "success"
       );
     } catch (e) {
       showToast(`창 모드 전환 실패: ${String(e)}`, "error");
     }
-  }, [chromeMode, chrome?.running, chrome?.mode, chrome?.visible, showToast]);
+  }, [chromeMode, chrome?.running, showToast]);
+
+  // 로그인 열기로 임시 표시 중인 창을 저장된 기본 설정(예: 잠수함)으로 즉시 복귀
+  const restoreChromeMode = useCallback(async () => {
+    try {
+      const applied = await invoke<string>("chrome_visibility_set", { mode: chromeMode });
+      setChromeMode(applied as ChromeMode);
+      if (chrome?.running) {
+        try {
+          setChrome(await invoke<ChromeStatus>("chrome_status"));
+        } catch {}
+      }
+      showToast(`Chrome 창을 기본 모드(${CHROME_MODE_LABEL[chromeMode]})로 복귀했습니다.`, "success");
+    } catch (e) {
+      showToast(`기본 모드 복귀 실패: ${String(e)}`, "error");
+    }
+  }, [chromeMode, chrome?.running, showToast]);
 
   const closeChrome = useCallback(async () => {
     try {
@@ -1924,6 +2029,7 @@ export default function App() {
             <div
               className={`usage-pill ${usageWarn ? "warn" : ""}`}
               title={[
+                "Google Gemini 사용량",
                 usage.current_reset ? `현재 초기화: ${usage.current_reset}` : "",
                 usage.weekly_reset ? `주간 초기화: ${usage.weekly_reset}` : "",
                 usage.checked_at ? `조회: ${usage.checked_at}` : "",
@@ -1931,7 +2037,7 @@ export default function App() {
                 .filter(Boolean)
                 .join(" · ")}
             >
-              <span>사용량 {usage.current_pct ?? "?"}% / 주 {usage.weekly_pct ?? "?"}%</span>
+              <span>Gemini 사용량 {usage.current_pct ?? "?"}% / 주 {usage.weekly_pct ?? "?"}%</span>
               <span className="usage-meter">
                 <span className="usage-meter-fill" style={{ width: `${Math.min(100, usagePctMax)}%` }} />
               </span>
@@ -1966,12 +2072,26 @@ export default function App() {
 
           <button
             className="chrome-pill"
-            onClick={() => (chrome?.running ? void toggleVisible() : void openChrome(true))}
-            title={chrome?.running ? "Chrome 창 보이기/숨기기 전환" : "Chrome 로그인 창 열기"}
+            onClick={() =>
+              chrome?.running
+                ? void (chromeTempOverride ? restoreChromeMode() : toggleVisible())
+                : void openChrome(true)
+            }
+            title={
+              !chrome?.running
+                ? "Chrome 로그인 창 열기"
+                : chromeTempOverride
+                  ? `임시 ${CHROME_MODE_LABEL[chromeModeNow]} 중 (기본 설정: ${CHROME_MODE_LABEL[chromeMode]}) — 클릭해 기본 모드로 복귀`
+                  : `Chrome 창 모드 (${CHROME_MODE_LABEL[chromeMode]}) — 클릭해 전환`
+            }
           >
             <span className={`status-dot ${chrome?.running ? "on" : ""}`} />
             <span>
-              {chrome?.running ? `Chrome · ${CHROME_MODE_LABEL[chromeModeNow]}` : "Chrome 꺼짐"}
+              {!chrome?.running
+                ? "Chrome 꺼짐"
+                : chromeTempOverride
+                  ? `Chrome · 임시 ${CHROME_MODE_LABEL[chromeModeNow]}`
+                  : `Chrome · ${CHROME_MODE_LABEL[chromeMode]}`}
             </span>
           </button>
 
@@ -2012,7 +2132,7 @@ export default function App() {
           <button
             className="caption-btn close"
             onClick={onClose}
-            title="닫기 (MCP 가동 중엔 트레이로 숨김)"
+            title="닫기 (MCP 가동 중엔 트레이로 숨김 · Ctrl+W)"
             aria-label="닫기"
           >
             <IconClose />
@@ -2020,7 +2140,7 @@ export default function App() {
           <button
             className="caption-btn force-close"
             onClick={onForceQuit}
-            title="완전 종료 (트레이 없이 즉시 종료 · Ctrl+W)"
+            title="완전 종료 (트레이 없이 즉시 종료)"
             aria-label="완전 종료"
           >
             <svg width="16" height="12" viewBox="0 0 18 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
@@ -2228,14 +2348,14 @@ export default function App() {
                 <button
                   className="btn sm"
                   onClick={() => void toggleVisible()}
-                  title={`현재: ${CHROME_MODE_LABEL[chromeModeNow]} — 클릭하면 다음 모드로 (보이기 → 숨기기 → 잠수함: Alt+Tab/작업 표시줄에서도 숨김)`}
+                  title={`기본 모드: ${CHROME_MODE_LABEL[chromeMode]} — 클릭해 변경 (로그인 열기로 임시 표시해도 기본 설정은 유지됩니다)`}
                 >
-                  {chromeModeNow === "shown" ? (
+                  {chromeMode === "shown" ? (
                     <IconEye size={13} />
                   ) : (
                     <IconEyeOff size={13} />
                   )}
-                  <span>{CHROME_MODE_LABEL[chromeModeNow]}</span>
+                  <span>{CHROME_MODE_LABEL[chromeMode]}</span>
                 </button>
                 <button
                   className="btn sm"
@@ -2815,6 +2935,34 @@ export default function App() {
                               ? "로그인 필요"
                               : chrome.login}
                     </span>
+                    {(() => {
+                      const primaryAcc = accounts?.accounts?.[0];
+                      if (!primaryAcc) return null;
+                      const resetInfo = primaryAcc.reset_text ?? primaryAcc.quota_until ?? "";
+                      return (
+                        <>
+                          <span
+                            className={`chip ${primaryAcc.block_kind ? "chip-held_account" : "chip-harvested"}`}
+                            title={
+                              primaryAcc.block_kind
+                                ? `Gemini 발송 채널 상태: ${primaryAcc.block_kind}${resetInfo ? ` (${resetInfo})` : ""}`
+                                : "Gemini 자막 발송 채널 정상"
+                            }
+                          >
+                            {primaryAcc.block_kind
+                              ? `발송 차단 (${primaryAcc.block_kind}${resetInfo ? ` · ${resetInfo}` : ""})`
+                              : primaryAcc.plan
+                                ? `발송 정상 · ${primaryAcc.plan}`
+                                : "발송 정상"}
+                          </span>
+                          {primaryAcc.block_kind && (
+                            <button className="btn sm" onClick={() => void clearBlock(primaryAcc.id)}>
+                              차단 해제
+                            </button>
+                          )}
+                        </>
+                      );
+                    })()}
                     {rcloneStatus?.email_match === false && (
                       <span className="chip chip-policy_blocked">⚠️ rclone 계정 ≠ 기대 계정</span>
                     )}
@@ -2860,42 +3008,8 @@ export default function App() {
                 </div>
 
                 <div className="card">
-                  <div className="card-head">등록된 계정</div>
-                  {(accounts?.accounts ?? []).length > 0 ? (
-                    (accounts?.accounts ?? []).map((a) => (
-                      <div key={a.id} className="account-row">
-                        <span className="account-name">{a.name}</span>
-                        <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
-                          {a.enabled ? "활성" : "비활성"}
-                        </span>
-                        <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
-                          {a.plan ?? "플랜 미확인"}
-                        </span>
-                        <div>
-                          <span className={a.block_kind ? "chip chip-held_account" : "chip chip-harvested"}>
-                            {a.block_kind ?? "정상"}
-                          </span>
-                        </div>
-                        <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
-                          {a.reset_text ?? a.quota_until ?? ""}
-                        </span>
-                        {a.block_kind ? (
-                          <button className="btn sm" onClick={() => void clearBlock(a.id)}>
-                            차단 해제
-                          </button>
-                        ) : (
-                          <span />
-                        )}
-                      </div>
-                    ))
-                  ) : (
-                    <div className="card-desc">계정 정보를 불러오지 못했습니다.</div>
-                  )}
-                </div>
-
-                <div className="card">
                   <div className="card-head">
-                    <span>rclone 수신 계정</span>
+                    <span>구글 드라이브 수신 (rclone)</span>
                     <span
                       className={`chip ${rcloneStatus?.ready ? "chip-harvested" : rcloneStatus?.conf_exists ? "chip-held_quota" : "chip-policy_blocked"}`}
                     >
@@ -2908,34 +3022,27 @@ export default function App() {
                             : "미설정"}
                     </span>
                   </div>
-                  <div className="card-desc">{rcloneStatus?.message ?? "rclone 계정 상태를 확인하고 있습니다…"}</div>
-                  {rcloneStatus && (
-                    <div className="prop-list" style={{ gap: 6 }}>
-                      <div className="card-row" style={{ gap: 6 }}>
-                        <span className="prop-label">remote</span>
-                        <span className="prop-val mono">{rcloneStatus.remote}</span>
-                        <span className="prop-label">rclone 계정</span>
-                        <span className="prop-val mono">{rcloneStatus.remote_email ?? "확인 불가"}</span>
-                        <span className="prop-label">기대 계정</span>
-                        <span className="prop-val mono">{rcloneStatus.expected_email ?? "미설정"}</span>
-                      </div>
-                      {rcloneStatus.remotes.length > 0 && (
-                        <div className="card-row" style={{ gap: 6 }}>
-                          <span className="prop-label">설정된 remote</span>
-                          <span className="prop-val mono">{rcloneStatus.remotes.join(", ")}</span>
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  <div className="card-desc">
+                    {rcloneStatus == null ? (
+                      "연결 상태 확인 중…"
+                    ) : rcloneStatus.ready ? (
+                      <>
+                        <span className="mono">{rcloneStatus.remote}</span> →{" "}
+                        <span className="mono">{rcloneStatus.remote_email ?? rcloneStatus.expected_email ?? ""}</span>
+                      </>
+                    ) : (
+                      rcloneStatus.message
+                    )}
+                  </div>
                   <div className="card-row">
                     <button className="btn primary" onClick={() => void setupRclone()}>
-                      계정 설정 열기
+                      계정 설정
                     </button>
                     <button className="btn" onClick={() => void addRcloneAccount()} disabled={rcloneBusyMsg != null}>
                       {rcloneBusyMsg ?? "새 구글 계정"}
                     </button>
                     <button className="btn" onClick={() => void loadRcloneStatus()}>
-                      <IconRefresh size={13} /> 상태 새로고침
+                      <IconRefresh size={13} /> 새로고침
                     </button>
                   </div>
                 </div>
@@ -2943,25 +3050,62 @@ export default function App() {
                 <div className="card">
                   <div className="card-head">
                     <span>스킬 · {skill?.name ?? "srt"}</span>
-                    <span className={skill?.changed ? "chip chip-held_quota" : "chip chip-harvested"}>
-                      {skill ? (skill.changed ? "변경됨" : "최신") : "미확인"}
+                    <span
+                      className={
+                        !skill
+                          ? "chip chip-ingested"
+                          : !skill.changed
+                            ? "chip chip-harvested"
+                            : skill.newer_side === "installed"
+                              ? "chip chip-ingested"
+                              : "chip chip-held_quota"
+                      }
+                    >
+                      {!skill
+                        ? "미확인"
+                        : !skill.changed
+                          ? "최신 일치"
+                          : skill.newer_side === "local"
+                            ? "로컬이 더 최신"
+                            : skill.newer_side === "installed"
+                              ? "설치본이 더 최신"
+                              : "내용 다름"}
                     </span>
                   </div>
-                  <div className="card-desc">
-                    로컬 해시 {skill?.hash.slice(0, 12) ?? "?"} · 설치 해시{" "}
-                    {skill?.installed_hash?.slice(0, 12) ?? "없음"} · 상태 {skill?.status ?? "?"}
+                  <div
+                    className="card-desc"
+                    title={
+                      skill
+                        ? `로컬 해시: ${skill.hash.slice(0, 12)} / 설치 해시: ${skill.installed_hash?.slice(0, 12) ?? "없음"}`
+                        : undefined
+                    }
+                  >
+                    로컬 수정 {skill?.local_updated_at ?? "미확인"} · 마지막 Gemini 설치{" "}
+                    {skill?.installed_at ?? (skill?.installed_hash ? "시각 기록 없음" : "미설치")}
+                    {skill?.changed && (
+                      <>
+                        {" · "}
+                        <strong>
+                          {skill.newer_side === "local"
+                            ? "로컬 → Gemini 반영 권장"
+                            : skill.newer_side === "installed"
+                              ? "Gemini → 로컬 동기화 권장"
+                              : "최신으로 동기화 시 자동 대조"}
+                        </strong>
+                      </>
+                    )}
                   </div>
                   <div className="card-row">
-                    <button className="btn" onClick={() => void verifySkill()} disabled={!chrome?.running}>
-                      스킬 확인 (/srt)
-                    </button>
                     <button
-                      className="btn"
+                      className={`btn ${skill?.changed ? "primary" : ""}`}
                       onClick={() => void syncSkill()}
                       disabled={busy}
-                      title="로컬 srt.txt 와 Gemini 스킬을 해시로 대조해 최신 쪽으로 반영 (구글이 최신이면 로컬로 가져옴)"
+                      title="로컬 srt.txt 와 Gemini 스킬을 해시·시각으로 대조해 최신 쪽으로 자동 반영"
                     >
                       <IconRefresh size={13} /> 최신으로 동기화
+                    </button>
+                    <button className="btn" onClick={() => void verifySkill()} disabled={!chrome?.running}>
+                      스킬 확인 (/srt)
                     </button>
                     <button className="btn" onClick={() => void markInstalled()} disabled={!skill}>
                       설치됨 표시
@@ -3275,44 +3419,6 @@ export default function App() {
               <div className="page-scroll">
                 <div className="card">
                   <div className="card-head">
-                    <IconPersonaChat size={15} /> 페르소나 채팅 (1:1 티키타카 · PC 제어 · 장기 기억)
-                  </div>
-                  <div className="guide-kv">
-                    <span className="k">대화 시작 · 목록</span>
-                    <span className="v">
-                      좌측 레일 <span className="guide-code">9</span>번으로 이동합니다. 대화목록은 항상 열려 있으며,
-                      상단 <span className="guide-code">+</span> 버튼에서 사만다 등 프리셋을 고르거나 나만의 페르소나를 직접 만들어 영구 저장할 수 있습니다.
-                      추가 API 비용 없이 전용 Chrome(잠수함 모드)의 Gemini 채널로 실시간 스트리밍 대화를 이어갑니다.
-                    </span>
-                    <span className="k">4분할 폭 조절</span>
-                    <span className="v">
-                      <strong>[대화목록 ↔ 채팅]</strong>, <strong>[채팅 ↔ 우측 설정]</strong> 경계선을 마우스로 드래그해 패널 폭을 자유롭게 조절할 수 있습니다.
-                      경계선을 더블클릭하면 기본 폭으로 복원되며 조절한 폭은 자동 저장됩니다.
-                    </span>
-                    <span className="k">하단 + 도구 팔레트</span>
-                    <span className="v">
-                      입력창 왼쪽 <span className="guide-code">+</span> 버튼에 마우스를 올리면
-                      <strong> ⚡ MCP PC 도구(자동/강제 ON/끄기) · 👁️ 현재 PC 화면 공유 · 🎨 분위기 이미지 요청 · 🖼️ 사진 첨부(Ctrl+V·드래그&amp;드롭) · 🔊 답장 자동 음성읽기</strong>를 선택할 수 있습니다.
-                      켜진 옵션만 입력창 위에 칩으로 표시되며 클릭 한 번으로 끌 수 있고, 우측 마이크 버튼으로 한국어 음성 입력도 가능합니다.
-                    </span>
-                    <span className="k">작업 중 예약 전송</span>
-                    <span className="v">
-                      페르소나가 답변하거나 MCP PC 도구를 실행하는 동안에도 입력창이 잠기지 않습니다.
-                      다음 메시지를 미리 쓰고 <span className="guide-code">Enter</span>를 누르면 <strong>⏳ 대기열</strong>에 예약되어 현재 작업이 끝나자마자 자동으로 이어서 전송됩니다.
-                      (대기 칩 클릭=입력창으로 되돌려 수정 · <span className="guide-code">×</span>=예약 취소 · <span className="guide-code">⏹</span>=현재 작업 중단)
-                    </span>
-                    <span className="k">우측 설정 패널</span>
-                    <span className="v">
-                      상단 <strong>⚙ 설정</strong>에서 열 수 있으며, 구름이 상태 카드는 설정 공간을 넓게 쓰기 위해 기본 컴팩트형으로 표시됩니다(아바타·<span className="guide-code">▾</span> 클릭 시 펼치기).
-                      <br />· <strong>🎭 입히기</strong>: 글자 크기 · 4종 스킨(뮤즈·기존 크림·이슈미터·어둡게) · 내 호칭 · 대화 도중 페르소나 갈아입히기 · 성격/말투/호흡/테마 색상
-                      <br />· <strong>⚡ PC·속도</strong>: MCP 모드(자동/항상/끄기) · 권한 자동 허용 · 응답 속도 · Gemini AI 음성(TTS) 설정
-                      <br />· <strong>🧠 기억</strong>: 페르소나가 기억할 사실 추가/관리 · 대화가 길어졌을 때 <em>기억 압축 &amp; 새 세션</em>으로 속도 회복
-                    </span>
-                  </div>
-                </div>
-
-                <div className="card">
-                  <div className="card-head">
                     <IconSpark size={15} /> 자막은 이렇게 만들어집니다
                   </div>
                   <ol className="guide-list">
@@ -3359,6 +3465,30 @@ export default function App() {
                       </div>
                     </li>
                   </ol>
+                </div>
+
+                <div className="card">
+                  <div className="card-head">
+                    <IconPersonaChat size={15} /> 페르소나 채팅 — 일반 채팅과 다른 점
+                  </div>
+                  <div className="guide-kv">
+                    <span className="k">Gemini 웹 세션</span>
+                    <span className="v">
+                      별도 API 키·과금 없이 전용 Chrome(잠수함)의 Google Gemini 웹 세션을 직접 유지하며 실시간 스트리밍합니다.
+                    </span>
+                    <span className="k">MCP PC 제어</span>
+                    <span className="v">
+                      일반 대화와 달리 내장 MCP 서버(<span className="guide-code">mcpsrt</span>)와 연동해 명령 실행·시스템 진단·화면 공유·CUA GUI 제어·자막 큐 작업까지 대화 중 직접 수행합니다.
+                    </span>
+                    <span className="k">장기 기억 · 압축</span>
+                    <span className="v">
+                      세션과 별개로 로컬 SQLite에 기억을 영구 축적하며, 대화가 길어지면 기억만 압축해 새 Gemini 세션으로 속도를 회복합니다.
+                    </span>
+                    <span className="k">티키타카 · 예약 큐</span>
+                    <span className="v">
+                      대화 중에도 페르소나를 즉시 갈아입힐 수 있고, MCP 도구 실행·응답 대기 중에도 다음 메시지를 예약 대기열로 이어 보낼 수 있습니다.
+                    </span>
+                  </div>
                 </div>
 
                 <div className="card">
@@ -3458,8 +3588,10 @@ export default function App() {
                     <span className="v">목록 이동 · Space로 다중 선택 토글 · Enter로 재생</span>
                     <span className="k"><span className="guide-code">/</span> · <span className="guide-code">1~9</span> · <span className="guide-code">Ctrl+K</span></span>
                     <span className="v">검색창 포커스(/) · 탭 빠른 이동(1~9, 6=MCP 서버, 9=페르소나 채팅) · 명령 팔레트(Ctrl+K)</span>
-                    <span className="k"><span className="guide-code">Ctrl+W</span> · <span className="guide-code">××</span></span>
-                    <span className="v">트레이로 숨기지 않고 MCP·DB 정리 후 앱 즉시 완전 종료 (일반 × 버튼은 MCP 가동 시 트레이 숨김)</span>
+                    <span className="k"><span className="guide-code">Ctrl+W</span> · <span className="guide-code">×</span></span>
+                    <span className="v">창 닫기 (MCP 가동 중엔 트레이로 숨김)</span>
+                    <span className="k"><span className="guide-code">××</span></span>
+                    <span className="v">트레이로 숨기지 않고 MCP·DB 정리 후 앱 즉시 완전 종료</span>
                   </div>
                 </div>
               </div>
@@ -3636,6 +3768,155 @@ export default function App() {
             {tab === "persona"
               ? "페르소나 채팅 입력창에 사진이 바로 첨부됩니다"
               : "미디어 파일을 자동으로 스캔해 작업 큐에 추가합니다"}
+          </div>
+        </div>
+      )}
+
+      {/* Google Drive rclone 웹 설정 모달 (콘솔 없이 즉시 수정·저장) */}
+      {rcloneModalOpen && (
+        <div className="modal-backdrop" onClick={() => setRcloneModalOpen(false)}>
+          <div className="modal-dialog" style={{ width: 580, maxWidth: "92vw" }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h2 className="modal-title">
+                <IconUsers size={16} /> 구글 드라이브 계정 설정
+              </h2>
+              <button className="toast-close" onClick={() => setRcloneModalOpen(false)} aria-label="닫기">
+                <IconClose size={12} />
+              </button>
+            </div>
+
+            <div className="modal-body" style={{ gap: 12 }}>
+              <div className="card-row" style={{ justifyContent: "space-between" }}>
+                <div className="card-row" style={{ gap: 6 }}>
+                  <button
+                    className={`btn sm ${rcloneModalTab === "list" ? "primary" : ""}`}
+                    onClick={() => setRcloneModalTab("list")}
+                  >
+                    구글 드라이브 목록
+                  </button>
+                  <button
+                    className={`btn sm ${rcloneModalTab === "conf" ? "primary" : ""}`}
+                    onClick={() => setRcloneModalTab("conf")}
+                  >
+                    rclone.conf 직접 편집
+                  </button>
+                </div>
+                <button
+                  className="btn sm"
+                  onClick={() => void addRcloneAccount()}
+                  disabled={rcloneBusyMsg != null || rcloneSaving}
+                >
+                  {rcloneBusyMsg ?? "+ 새 구글 계정 연결"}
+                </button>
+              </div>
+
+              {rcloneModalTab === "list" ? (
+                <>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 280, overflowY: "auto" }}>
+                    {(() => {
+                      const driveList = (rcloneDetails?.entries ?? []).filter((e) => e.kind === "drive");
+                      if (driveList.length === 0) {
+                        return (
+                          <div className="card-desc">
+                            등록된 Google Drive 계정이 없습니다. 우측 상단 <strong>+ 새 구글 계정 연결</strong>을 눌러 추가하세요.
+                          </div>
+                        );
+                      }
+                      return driveList.map((entry) => (
+                        <div
+                          key={entry.name}
+                          className="account-row"
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            padding: "8px 12px",
+                            borderRadius: 10,
+                            border: "1px solid var(--border-subtle)",
+                            background: entry.is_active ? "var(--accent-soft)" : "var(--bg-card)",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                            <span className="mono" style={{ fontWeight: 600 }}>{entry.name}:</span>
+                            {entry.is_active && <span className="chip chip-harvested">사용 중</span>}
+                          </div>
+                          <div className="card-row" style={{ gap: 6 }}>
+                            {!entry.is_active && (
+                              <button
+                                className="btn sm primary"
+                                disabled={rcloneSaving}
+                                onClick={() => void selectRcloneRemote(entry.name)}
+                              >
+                                선택 적용
+                              </button>
+                            )}
+                            <button
+                              className={`btn sm ${armedRcloneDel === entry.name ? "danger" : ""}`}
+                              disabled={rcloneSaving}
+                              onClick={() => {
+                                if (armedRcloneDel !== entry.name) {
+                                  setArmedRcloneDel(entry.name);
+                                } else {
+                                  void deleteRcloneRemote(entry.name);
+                                }
+                              }}
+                              title={armedRcloneDel === entry.name ? "한 번 더 누르면 rclone.conf에서 삭제" : "계정 삭제"}
+                            >
+                              {armedRcloneDel === entry.name ? "삭제 확인" : "삭제"}
+                            </button>
+                          </div>
+                        </div>
+                      ));
+                    })()}
+                  </div>
+
+                  <div className="modal-field">
+                    <label className="modal-label">기대 구글 이메일 (수신 계정 일치 확인용)</label>
+                    <div className="card-row">
+                      <input
+                        className="input"
+                        style={{ flex: 1 }}
+                        placeholder="example@gmail.com"
+                        value={rcloneEditEmail}
+                        onChange={(e) => setRcloneEditEmail(e.target.value)}
+                      />
+                      <button
+                        className="btn sm"
+                        disabled={rcloneSaving}
+                        onClick={() => void saveRcloneConf()}
+                      >
+                        이메일 저장
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="modal-field">
+                  <label className="modal-label mono" style={{ fontSize: 12 }}>
+                    {rcloneDetails?.conf_path ?? "rclone.conf"}
+                  </label>
+                  <textarea
+                    className="input mono"
+                    style={{ minHeight: 260, fontSize: 12.5, lineHeight: 1.5, resize: "vertical" }}
+                    spellCheck={false}
+                    value={rcloneEditConf}
+                    onChange={(e) => setRcloneEditConf(e.target.value)}
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="modal-foot">
+              <button className="btn" onClick={() => setRcloneModalOpen(false)}>
+                닫기
+              </button>
+              {rcloneModalTab === "conf" && (
+                <button className="btn primary" disabled={rcloneSaving} onClick={() => void saveRcloneConf()}>
+                  {rcloneSaving ? "저장 중…" : "환경파일 즉시 저장"}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}

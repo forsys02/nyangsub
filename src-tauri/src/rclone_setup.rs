@@ -480,3 +480,213 @@ pub fn rclone_setup(db: State<'_, Db>, paths: State<'_, Paths>) -> Result<String
         db.get_setting("gdrive_account_email").ok().flatten().unwrap_or_else(|| "미설정".into())
     ))
 }
+
+#[derive(Debug, Serialize)]
+pub struct RcloneRemoteEntry {
+    pub name: String,
+    pub kind: String,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RcloneConfigDetails {
+    pub conf_path: String,
+    pub active_remote: String,
+    pub expected_email: String,
+    pub entries: Vec<RcloneRemoteEntry>,
+    pub raw_conf: String,
+}
+
+/// rclone.conf 원문에서 [section] 과 type = ... 을 파싱한다 (rclone 프로세스 호출 없이 즉시).
+fn parse_rclone_conf_entries(text: &str, active_name: &str) -> Vec<RcloneRemoteEntry> {
+    let mut out: Vec<RcloneRemoteEntry> = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_type = String::new();
+
+    let flush = |out: &mut Vec<RcloneRemoteEntry>, name: Option<String>, kind: &mut String| {
+        if let Some(n) = name {
+            if !n.is_empty() {
+                out.push(RcloneRemoteEntry {
+                    is_active: n.eq_ignore_ascii_case(active_name),
+                    name: n,
+                    kind: if kind.is_empty() { "unknown".into() } else { kind.clone() },
+                });
+            }
+        }
+        kind.clear();
+    };
+
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') && t.len() > 2 {
+            flush(&mut out, cur_name.take(), &mut cur_type);
+            cur_name = Some(t[1..t.len() - 1].trim().to_string());
+        } else if cur_name.is_some() {
+            if let Some((k, v)) = t.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("type") {
+                    cur_type = v.trim().to_string();
+                }
+            }
+        }
+    }
+    flush(&mut out, cur_name.take(), &mut cur_type);
+    out
+}
+
+/// UI 웹 설정 모달용: 현재 rclone.conf 원문 + remote 목록 + 활성 계정 정보 조회 (콘솔 없음)
+#[tauri::command]
+pub fn rclone_list_details(db: State<'_, Db>, paths: State<'_, Paths>) -> Result<RcloneConfigDetails, String> {
+    let conf = db
+        .get_setting("rclone_conf")
+        .ok()
+        .flatten()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| paths.rclone_conf());
+    let active_remote = db
+        .get_setting("gdrive_remote")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "gd_forsys02:".to_string());
+    let active_name = active_remote.trim_end_matches(':');
+    let expected_email = db
+        .get_setting("gdrive_account_email")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let raw_conf = std::fs::read_to_string(&conf).unwrap_or_default();
+    let entries = parse_rclone_conf_entries(&raw_conf, active_name);
+    Ok(RcloneConfigDetails {
+        conf_path: conf.to_string_lossy().to_string(),
+        active_remote,
+        expected_email,
+        entries,
+        raw_conf,
+    })
+}
+
+/// UI 웹 설정: 선택한 remote 를 활성 수신 계정으로 즉시 지정하고 이메일을 동기화한다.
+#[tauri::command]
+pub async fn rclone_select_remote(
+    remote_name: String,
+    expected_email: Option<String>,
+    db: State<'_, Db>,
+    paths: State<'_, Paths>,
+) -> Result<String, String> {
+    let clean = remote_name.trim().trim_end_matches(':');
+    if clean.is_empty() {
+        return Err("remote 이름이 비어 있습니다.".into());
+    }
+    let remote = format!("{clean}:");
+    let conf = db
+        .get_setting("rclone_conf")
+        .ok()
+        .flatten()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| paths.rclone_conf());
+
+    db.set_setting("gdrive_remote", &remote).map_err(|e| e.to_string())?;
+
+    let explicit_email = expected_email
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let resolved_email = match explicit_email {
+        Some(e) => Some(e),
+        None => {
+            if let Some(tok) = get_remote_token(&conf, clean) {
+                email_from_token(&tok)
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(ref em) = resolved_email {
+        db.set_setting("gdrive_account_email", em).map_err(|e| e.to_string())?;
+    }
+
+    Ok(match resolved_email {
+        Some(em) => format!("수신 계정 전환 완료: {remote} ({em})"),
+        None => format!("수신 remote 전환 완료: {remote}"),
+    })
+}
+
+/// UI 웹 설정: rclone.conf 에서 선택한 remote 를 콘솔 없이 즉시 삭제한다.
+#[tauri::command]
+pub async fn rclone_delete_remote(
+    remote_name: String,
+    db: State<'_, Db>,
+    paths: State<'_, Paths>,
+) -> Result<String, String> {
+    let clean = remote_name.trim().trim_end_matches(':');
+    if clean.is_empty() {
+        return Err("삭제할 remote 이름이 비어 있습니다.".into());
+    }
+    let conf = db
+        .get_setting("rclone_conf")
+        .ok()
+        .flatten()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| paths.rclone_conf());
+    let bin = paths.rclone();
+    if !bin.is_file() {
+        return Err(format!("rclone 실행 파일이 없습니다: {}", bin.display()));
+    }
+    let mut cmd = tokio::process::Command::new(&bin);
+    crate::winproc::hide_console_tokio(&mut cmd);
+    let out = cmd
+        .arg("--config")
+        .arg(&conf)
+        .args(["config", "delete", clean])
+        .output()
+        .await
+        .map_err(|e| format!("rclone config delete 실행 실패: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "remote 삭제 실패: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(format!("remote '{clean}' 삭제 완료"))
+}
+
+/// UI 웹 설정: rclone.conf 원문과 선택적 활성 remote/기대 이메일을 즉시 저장한다.
+#[tauri::command]
+pub fn rclone_save_conf(
+    content: String,
+    active_remote: Option<String>,
+    expected_email: Option<String>,
+    db: State<'_, Db>,
+    paths: State<'_, Paths>,
+) -> Result<String, String> {
+    let conf = db
+        .get_setting("rclone_conf")
+        .ok()
+        .flatten()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| paths.rclone_conf());
+    if let Some(parent) = conf.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // 기존 파일 백업 후 즉시 저장
+    if conf.is_file() {
+        let bak = conf.with_extension("conf.bak");
+        let _ = std::fs::copy(&conf, &bak);
+    }
+    let normalized = content.replace("\r\n", "\n");
+    std::fs::write(&conf, normalized.as_bytes()).map_err(|e| format!("rclone.conf 저장 실패: {e}"))?;
+
+    if let Some(r) = active_remote {
+        let clean = r.trim().trim_end_matches(':');
+        if !clean.is_empty() {
+            db.set_setting("gdrive_remote", &format!("{clean}:")).map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(em) = expected_email {
+        let trimmed = em.trim();
+        if !trimmed.is_empty() {
+            db.set_setting("gdrive_account_email", trimmed).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(format!("환경파일 저장 완료: {}", conf.display()))
+}

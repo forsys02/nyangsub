@@ -1060,6 +1060,11 @@ pub async fn mcp_run_pc_tool(
             | "persona_memory_save"
             | "persona_memory_list"
             | "pc_make_pptx"
+            | "web_fetch"
+            | "pc_window_process"
+            | "pc_file_ops"
+            | "media_toolkit"
+            | "pc_make_report"
     );
     if !allowed {
         return Err(format!("UI 직접 실행이 허용되지 않은 도구입니다: {tool_name}"));

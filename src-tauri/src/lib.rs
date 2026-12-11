@@ -282,6 +282,13 @@ pub fn run() {
             // 종료 직전 MCP 정리 + WAL 체크포인트 → 재시작 후에도 작업 큐와 MCP 설정이 그대로 이어진다.
             // [수정] 런타임 안에서 block_on 하지 않고 동기 정리(터널은 taskkill)로 데드락 위험 제거.
             if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(chrome) = handle.try_state::<chrome::ChromeState>() {
+                    if let Ok(mut guard) = chrome.inner.try_lock() {
+                        if guard.has_owned_child() {
+                            guard.close();
+                        }
+                    }
+                }
                 if let Some(mcp) = handle.try_state::<mcp::McpState>() {
                     mcp.shutdown_blocking();
                 }

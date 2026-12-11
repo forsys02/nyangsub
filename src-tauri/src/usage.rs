@@ -91,9 +91,10 @@ pub async fn fetch(session: &mut ChromeSession, authuser: Option<&str>) -> anyho
     };
     let cdp = session.cdp().await?;
     let created = cdp
-        .cmd(
+        .cmd_timeout(
             "Target.createTarget",
             serde_json::json!({ "url": url, "background": true }),
+            Duration::from_secs(8),
         )
         .await?;
     let target_id = created
@@ -102,9 +103,10 @@ pub async fn fetch(session: &mut ChromeSession, authuser: Option<&str>) -> anyho
         .ok_or_else(|| anyhow::anyhow!("사용량 탭 생성 실패"))?
         .to_string();
     let attached = cdp
-        .cmd(
+        .cmd_timeout(
             "Target.attachToTarget",
             serde_json::json!({ "targetId": target_id, "flatten": true }),
+            Duration::from_secs(5),
         )
         .await?;
     let sid = attached
@@ -114,32 +116,47 @@ pub async fn fetch(session: &mut ChromeSession, authuser: Option<&str>) -> anyho
         .to_string();
 
     let mut text = String::new();
-    for _ in 0..30 {
+    let mut err_streak: u32 = 0;
+    for _ in 0..25 {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let r = cdp
-            .cmd_in(
+            .cmd_in_timeout(
                 "Runtime.evaluate",
                 serde_json::json!({
                     "expression": "document.body ? document.body.innerText.slice(0, 6000) : ''",
                     "returnByValue": true
                 }),
                 &sid,
+                Duration::from_secs(4),
             )
             .await;
-        if let Ok(v) = r {
-            text = v
-                .get("result")
-                .and_then(|r| r.get("value"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            if text.contains("현재 사용량") || text.contains("주간 한도") {
-                break;
+        match r {
+            Ok(v) => {
+                err_streak = 0;
+                text = v
+                    .get("result")
+                    .and_then(|r| r.get("value"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if text.contains("현재 사용량") || text.contains("주간 한도") {
+                    break;
+                }
+            }
+            Err(_) => {
+                err_streak += 1;
+                if err_streak >= 3 {
+                    break;
+                }
             }
         }
     }
     let _ = cdp
-        .cmd("Target.closeTarget", serde_json::json!({ "targetId": target_id }))
+        .cmd_timeout(
+            "Target.closeTarget",
+            serde_json::json!({ "targetId": target_id }),
+            Duration::from_secs(3),
+        )
         .await;
 
     let info = parse(&text);
@@ -194,9 +211,11 @@ pub fn chrome_visible(db: &Db) -> bool {
         .unwrap_or(true)
 }
 
-/// 앱 시작 직후 1회 + 10분 주기로 사용량을 갱신한다.
+/// 앱 시작 6초 후 1회 + 10분 주기로 사용량을 갱신한다.
+/// (시작 직후 Chrome 상태 복원·로그인 열기·페르소나 워밍과 락 경합을 피하기 위해 짧게 유예)
 pub fn spawn_watcher(handle: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(6)).await;
         loop {
             refresh(&handle).await;
             tokio::time::sleep(Duration::from_secs(REFRESH_SECS)).await;
@@ -213,8 +232,11 @@ async fn refresh(handle: &tauri::AppHandle) {
     ) else {
         return;
     };
+    // 백그라운드 주기 조회는 사용자 조작(로그인 열기·페르소나 전송)을 절대 막지 않는다.
+    let Ok(mut guard) = chrome.inner.try_lock() else {
+        return;
+    };
     let authuser = db.get_setting("gdrive_account_email").ok().flatten();
-    let mut guard = chrome.inner.lock().await;
     let was_running = guard.is_running();
     // 사용량 조회는 항상 화면 밖(인비저블)에서 잠깐 열고, 새로 띄웠다면 즉시 닫아 빈 페이지가 남지 않게 한다.
     let ok = if was_running {
@@ -223,7 +245,12 @@ async fn refresh(handle: &tauri::AppHandle) {
         guard.ensure(&paths, false).await.is_ok()
     };
     if ok {
-        if let Ok(info) = fetch(&mut guard, authuser.as_deref()).await {
+        if let Ok(Ok(info)) = tokio::time::timeout(
+            Duration::from_secs(35),
+            fetch(&mut guard, authuser.as_deref()),
+        )
+        .await
+        {
             save(&db, &info);
         }
         if !was_running {

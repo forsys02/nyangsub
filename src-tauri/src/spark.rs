@@ -55,14 +55,8 @@ pub(crate) async fn dispatch_impl(
     }
 
     let account_id = db.ensure_default_account(&paths.chrome_dir.join("default").to_string_lossy())?;
-    // 🖥️ 작업용 크롬창 노출 여부 (설정 chrome_visible, 기본 on = 노출).
-    //    앱 완성 전까지는 항상 노출해 사용자가 오류를 눈으로 확인할 수 있게 한다.
-    let chrome_visible = db
-        .get_setting("chrome_visible")
-        .ok()
-        .flatten()
-        .map(|v| !matches!(v.as_str(), "off" | "0" | "false"))
-        .unwrap_or(true);
+    // 🖥️ 작업용 크롬창 노출 여부 (설정 chrome_visible, 기본 on = 노출, 잠수함/숨김은 false).
+    let chrome_visible = crate::chrome::visibility_mode(db) == "shown";
     let mut guard = chrome.inner.lock().await;
     guard.ensure(paths, chrome_visible).await?;
 

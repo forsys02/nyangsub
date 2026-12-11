@@ -21,6 +21,15 @@ impl Cdp {
     }
 
     pub async fn cmd(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.cmd_timeout(method, params, Duration::from_secs(60)).await
+    }
+
+    pub async fn cmd_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
         let payload = json!({ "id": id, "method": method, "params": params });
@@ -28,8 +37,13 @@ impl Cdp {
             .send(Message::Text(payload.to_string().into()))
             .await?;
 
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(60), self.ws.next())
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                anyhow::bail!("CDP 응답 타임아웃: {method}");
+            }
+            let frame = tokio::time::timeout(rem, self.ws.next())
                 .await
                 .map_err(|_| anyhow::anyhow!("CDP 응답 타임아웃: {method}"))?;
             let Some(msg) = frame else {
@@ -57,10 +71,20 @@ impl Cdp {
 
     /// JS 식을 실행하고 값을 그대로 돌려받는다.
     pub async fn eval(&mut self, expression: &str) -> anyhow::Result<Value> {
+        self.eval_timeout(expression, Duration::from_secs(60)).await
+    }
+
+    /// 지정 타임아웃 내에 JS 식을 실행하고 값을 돌려받는다.
+    pub async fn eval_timeout(
+        &mut self,
+        expression: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
         let r = self
-            .cmd(
+            .cmd_timeout(
                 "Runtime.evaluate",
                 json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
+                timeout,
             )
             .await?;
         if let Some(exc) = r.get("exceptionDetails") {
@@ -152,14 +176,31 @@ impl Cdp {
         params: Value,
         session_id: &str,
     ) -> anyhow::Result<Value> {
+        self.cmd_in_timeout(method, params, session_id, Duration::from_secs(60))
+            .await
+    }
+
+    /// 지정 타임아웃 내에 서브 타겟 세션 명령을 보낸다.
+    pub async fn cmd_in_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
         let payload = json!({ "id": id, "method": method, "params": params, "sessionId": session_id });
         self.ws
             .send(Message::Text(payload.to_string().into()))
             .await?;
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(60), self.ws.next())
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                anyhow::bail!("CDP 응답 타임아웃: {method}");
+            }
+            let frame = tokio::time::timeout(rem, self.ws.next())
                 .await
                 .map_err(|_| anyhow::anyhow!("CDP 응답 타임아웃: {method}"))?;
             let Some(msg) = frame else {
@@ -186,11 +227,23 @@ impl Cdp {
 
     /// 세션(플랫 모드의 서브 타겟)에서 JS 식을 실행하고 값을 돌려받는다.
     pub async fn eval_in(&mut self, expression: &str, session_id: &str) -> anyhow::Result<Value> {
+        self.eval_in_timeout(expression, session_id, Duration::from_secs(60))
+            .await
+    }
+
+    /// 지정 타임아웃 내에 서브 타겟 세션에서 JS 식을 실행하고 값을 돌려받는다.
+    pub async fn eval_in_timeout(
+        &mut self,
+        expression: &str,
+        session_id: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
         let r = self
-            .cmd_in(
+            .cmd_in_timeout(
                 "Runtime.evaluate",
                 json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
                 session_id,
+                timeout,
             )
             .await?;
         if let Some(exc) = r.get("exceptionDetails") {

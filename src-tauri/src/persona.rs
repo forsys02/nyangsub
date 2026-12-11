@@ -813,7 +813,7 @@ pub async fn persona_cancel_turn(
 }
 
 /// 페르소나 탭 진입/세션 전환 시 백그라운드 전용 탭을 미리 해당 대화 URL 로 워밍한다.
-/// Chrome 락이 바쁘면 기다리지 않고 즉시 건너뛴다(UI 무블로킹).
+/// Chrome 락이 바쁘면 기다리지 않고 즉시 건너뛰며, 전체 작업에 12초 상한을 둬 락 장기 점유를 원천 차단한다.
 #[tauri::command]
 pub async fn persona_warm_session(
     session_id: Option<String>,
@@ -824,37 +824,48 @@ pub async fn persona_warm_session(
     let Ok(mut guard) = chrome.inner.try_lock() else {
         return Ok(false);
     };
-    // [fix] 세션 진입 시 전용 Chrome이 안 떠 있으면 잠수함으로 조용히 자동 기동한다.
-    // 이미 떠 있으면 표시 모드를 건드리지 않는다.
-    if guard.ensure_for_persona(&paths).await.is_err() {
-        return Ok(false);
-    }
-    let Ok(tab_sid) = guard.ensure_persona_tab(false).await else {
-        return Ok(false);
-    };
     let target_url = session_id
         .as_deref()
         .and_then(|sid| db.persona_get_session(sid).ok())
         .and_then(|s| s.chat_url)
         .unwrap_or_else(|| "https://gemini.google.com/app".to_string());
-    let cur = match guard.cdp().await {
-        Ok(cdp) => cdp
-            .eval_in("location.href", &tab_sid)
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default(),
-        Err(_) => String::new(),
-    };
-    let same = match (extract_gemini_chat_id(&target_url), extract_gemini_chat_id(&cur)) {
-        (Some(a), Some(b)) => a == b,
-        (None, None) => cur.contains("gemini.google.com/app"),
-        _ => false,
-    };
-    if !same {
-        let _ = guard.navigate_in(&tab_sid, &target_url).await;
-    }
-    Ok(true)
+
+    let res = tokio::time::timeout(Duration::from_secs(12), async {
+        // [fix] 세션 진입 시 전용 Chrome이 안 떠 있으면 잠수함으로 조용히 자동 기동한다.
+        // 이미 [로그인 열기] 등으로 표시된 상태면 모드를 유지한다.
+        if guard.ensure_for_persona(&paths).await.is_err() {
+            return false;
+        }
+        let Ok(tab_sid) = guard.ensure_persona_tab(false).await else {
+            return false;
+        };
+        let cur = match guard.cdp().await {
+            Ok(cdp) => match cdp
+                .eval_in_timeout("location.href", &tab_sid, Duration::from_secs(3))
+                .await
+            {
+                Ok(v) => v.as_str().map(str::to_string).unwrap_or_default(),
+                Err(_) => {
+                    // 응답 없는 탭이면 즉시 닫아 다음 전송에서 새 탭을 열게 한다.
+                    guard.invalidate_persona_tab().await;
+                    return false;
+                }
+            },
+            Err(_) => return false,
+        };
+        let same = match (extract_gemini_chat_id(&target_url), extract_gemini_chat_id(&cur)) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => cur.contains("gemini.google.com/app"),
+            _ => false,
+        };
+        if !same && guard.navigate_in(&tab_sid, &target_url).await.is_err() {
+            guard.invalidate_persona_tab().await;
+            return false;
+        }
+        true
+    })
+    .await;
+    Ok(res.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -1598,29 +1609,58 @@ async fn send_impl(
     }
 
     let mut mcp_rx = mcp.subscribe_persona_events();
-    let mut guard = chrome.inner.lock().await;
+    // [fix] Chrome 락 대기 중에도 중지 버튼(cancel_flag)이 즉시 반응하도록 짧은 폴링 + 20초 상한 적용
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut guard = loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            emit_stream(app, session_id, "canceled", "", "전송이 취소되었습니다", &tool_calls, started);
+            anyhow::bail!("전송이 취소되었습니다.");
+        }
+        if let Ok(g) = chrome.inner.try_lock() {
+            break g;
+        }
+        if tokio::time::Instant::now() >= lock_deadline {
+            emit_stream(app, session_id, "error", "", "전용 Chrome 채널이 응답하지 않습니다", &tool_calls, started);
+            anyhow::bail!("전용 Chrome이 다른 작업으로 응답하지 않습니다. 잠시 후 다시 시도하거나 [크롬종료] 후 다시 시도해 주세요.");
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    };
     // [fix] 첫 대화: 전용 Chrome이 안 떠 있으면 잠수함으로 조용히 자동 기동하고,
-    // 이미 떠 있으면 표시 모드를 건드리지 않는다. 기동 실패 시에만 에러를 올려
-    // 프론트에서 기존 로그인 필요 안내를 띄운다 (자동 기동 시 로그인 창은 열지 않음).
+    // [로그인 열기]로 명시적으로 표시 중이면 모드를 유지한다.
     guard.ensure_for_persona(paths).await?;
     let tab_sid = guard.ensure_persona_tab(true).await?;
 
     // [fix] Gemini 는 hidden 탭에서 전송 버튼 클릭·Enter 를 조용히 무시한다(전송 요청 자체가 안 나감).
-    //   잠수함 창에서도 탭이 visible 이 될 때까지 활성화를 재시도하고, 끝내 숨김 상태면
-    //   전송 단계에서 20초를 허비하지 않도록 원인을 명확히 알린다.
+    //   잠수함 창에서도 탭이 visible 이 될 때까지 활성화를 재시도하고, 끝내 숨김 상태거나
+    //   탭 렌더러가 무응답이면 즉시 실패해 락 교착을 막는다.
     let mut tab_visible = false;
+    let mut vis_err_streak: u32 = 0;
     for _ in 0..12 {
-        let vis = guard
+        if cancel_flag.load(Ordering::SeqCst) {
+            emit_stream(app, session_id, "canceled", "", "전송이 취소되었습니다", &tool_calls, started);
+            anyhow::bail!("전송이 취소되었습니다.");
+        }
+        match guard
             .cdp()
             .await?
-            .eval_in("document.visibilityState", &tab_sid)
+            .eval_in_timeout("document.visibilityState", &tab_sid, Duration::from_secs(3))
             .await
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default();
-        if vis == "visible" {
-            tab_visible = true;
-            break;
+        {
+            Ok(v) => {
+                vis_err_streak = 0;
+                if v.as_str() == Some("visible") {
+                    tab_visible = true;
+                    break;
+                }
+            }
+            Err(e) => {
+                vis_err_streak += 1;
+                if vis_err_streak >= 3 {
+                    guard.invalidate_persona_tab().await;
+                    emit_stream(app, session_id, "error", "", "Chrome 탭 응답 없음", &tool_calls, started);
+                    anyhow::bail!("전용 Chrome 페르소나 탭이 응답하지 않습니다 ({e}). 다시 전송해 주세요.");
+                }
+            }
         }
         let _ = guard.ensure_persona_tab(true).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1634,7 +1674,7 @@ async fn send_impl(
     let cur_href = guard
         .cdp()
         .await?
-        .eval_in("location.href", &tab_sid)
+        .eval_in_timeout("location.href", &tab_sid, Duration::from_secs(4))
         .await
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -1652,12 +1692,11 @@ async fn send_impl(
             }
         }
     } else if !cur_href.contains("gemini.google.com/app") || extract_gemini_chat_id(&cur_href).is_some() {
-        guard
-            .navigate_in(&tab_sid, "https://gemini.google.com/app")
-            .await?;
+        if let Err(e) = guard.navigate_in(&tab_sid, "https://gemini.google.com/app").await {
+            guard.invalidate_persona_tab().await;
+            return Err(e);
+        }
     }
-
-    let cdp = guard.cdp().await?;
 
     // 통합 프리플라이트 점검 (SSO/SPA 핸드쉐이킹 완료 대기 + 로그인 + 컴포저 준비 + 만료 감지 + 스냅샷)
     let expected_id = session.chat_url.as_deref().and_then(extract_gemini_chat_id);
@@ -1666,6 +1705,7 @@ async fn send_impl(
     let mut before_last_norm = String::new();
     let mut composer_ready = false;
     let mut login_fail_streak: u32 = 0;
+    let mut preflight_err_streak: u32 = 0;
     let mut prev_seen_res_count: u64 = 0;
     let mut res_count_stable_ticks: u32 = 0;
     let expect_existing_history = expected_id.is_some() && !prev_db_reply_norm.is_empty();
@@ -1675,8 +1715,10 @@ async fn send_impl(
             emit_stream(app, session_id, "canceled", "", "전송이 취소되었습니다", &tool_calls, started);
             anyhow::bail!("전송이 취소되었습니다.");
         }
-        let pre_raw = cdp
-            .eval_in(
+        let pre_eval = guard
+            .cdp()
+            .await?
+            .eval_in_timeout(
                 r#"(function(){
                     const href = location.href;
                     const ready = document.readyState === 'complete';
@@ -1708,11 +1750,26 @@ async fn send_impl(
                     });
                 })()"#,
                 &tab_sid,
+                Duration::from_secs(4),
             )
-            .await
-            .ok()
-            .and_then(|v| v.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()))
-            .unwrap_or(Value::Null);
+            .await;
+        let pre_raw = match pre_eval {
+            Ok(v) => {
+                preflight_err_streak = 0;
+                v.as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or(Value::Null)
+            }
+            Err(e) => {
+                preflight_err_streak += 1;
+                if preflight_err_streak >= 3 {
+                    guard.invalidate_persona_tab().await;
+                    anyhow::bail!("Gemini 탭이 응답하지 않습니다 ({e}). 다시 전송해 주세요.");
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
 
         let is_ready = pre_raw.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
         let login_req = pre_raw.get("loginRequired").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1790,11 +1847,19 @@ async fn send_impl(
     }
 
     if needs_recovery {
-        guard
+        if let Err(e) = guard
             .navigate_in(&tab_sid, "https://gemini.google.com/app")
-            .await?;
-        let cdp = guard.cdp().await?;
+            .await
+        {
+            guard.invalidate_persona_tab().await;
+            return Err(e);
+        }
+        let mut rec_err_streak: u32 = 0;
         for i in 0..40 {
+            if cancel_flag.load(Ordering::SeqCst) {
+                emit_stream(app, session_id, "canceled", "", "전송이 취소되었습니다", &tool_calls, started);
+                anyhow::bail!("전송이 취소되었습니다.");
+            }
             // [fix] 콜드 탭은 Quill 에디터(ql-editor)가 뜬 뒤에 주입해야 내용이 유실되지 않는다.
             // 미래 DOM 변경 대비 30틱(3.6초) 이후엔 기존 범용 셀렉터로 폴백.
             let probe = if i < 30 {
@@ -1802,15 +1867,26 @@ async fn send_impl(
             } else {
                 "!!document.querySelector('rich-textarea, div[contenteditable=\"true\"], textarea')"
             };
-            let ready = cdp
-                .eval_in(probe, &tab_sid)
+            match guard
+                .cdp()
+                .await?
+                .eval_in_timeout(probe, &tab_sid, Duration::from_secs(3))
                 .await
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if ready {
-                composer_ready = true;
-                break;
+            {
+                Ok(v) => {
+                    rec_err_streak = 0;
+                    if v.as_bool().unwrap_or(false) {
+                        composer_ready = true;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    rec_err_streak += 1;
+                    if rec_err_streak >= 3 {
+                        guard.invalidate_persona_tab().await;
+                        anyhow::bail!("Gemini 복구 탭이 응답하지 않습니다 ({e}). 다시 전송해 주세요.");
+                    }
+                }
             }
             tokio::time::sleep(Duration::from_millis(120)).await;
         }

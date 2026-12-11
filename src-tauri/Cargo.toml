@@ -1,6 +1,6 @@
 [package]
 name = "nyangsub"
-version = "0.6.1"
+version = "0.7.21"
 description = "냥자막 - Gemini Spark 자막 스튜디오"
 authors = ["byus"]
 edition = "2021"

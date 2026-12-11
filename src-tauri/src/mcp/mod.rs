@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::sync::{broadcast, watch, Mutex, RwLock};
 
 use crate::config::Paths;
 use crate::db::Db;
@@ -104,6 +104,17 @@ fn default_workspace_dir() -> String {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PersonaToolEvent {
+    pub kind: String, // "tool_start" | "tool_done" | "reply_written"
+    pub session_id: Option<String>,
+    pub message_id: Option<i64>,
+    pub tool_name: String,
+    pub preview: String,
+    pub ok: bool,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct McpStatus {
     pub running: bool,
     pub external_owner: bool,
@@ -120,6 +131,7 @@ pub struct McpStatus {
     pub cua_enabled: bool,
     pub cua_available: bool,
     pub cua_tools_count: usize,
+    pub base_tools_count: usize,
     pub tools_count: usize,
     pub cloudflared_available: bool,
     pub last_error: Option<String>,
@@ -138,24 +150,37 @@ struct RunningServer {
 }
 
 pub struct McpState {
+    op_lock: Mutex<()>,
     runtime: Mutex<Option<RunningServer>>,
     cua: Arc<CuaMcpBridge>,
     logs: Arc<RwLock<VecDeque<String>>>,
     last_error: Mutex<Option<String>>,
+    persona_tx: broadcast::Sender<PersonaToolEvent>,
 }
 
 impl Default for McpState {
     fn default() -> Self {
+        let (persona_tx, _) = broadcast::channel(64);
         Self {
+            op_lock: Mutex::new(()),
             runtime: Mutex::new(None),
             cua: Arc::new(CuaMcpBridge::default()),
             logs: Arc::new(RwLock::new(VecDeque::with_capacity(300))),
             last_error: Mutex::new(None),
+            persona_tx,
         }
     }
 }
 
 impl McpState {
+    pub fn subscribe_persona_events(&self) -> broadcast::Receiver<PersonaToolEvent> {
+        self.persona_tx.subscribe()
+    }
+
+    pub async fn is_cua_enabled(&self) -> bool {
+        self.cua.is_enabled().await
+    }
+
     pub async fn push_log(&self, msg: impl Into<String>) {
         let entry = format!("[{}] {}", chrono::Local::now().format("%H:%M:%S"), msg.into());
         let mut g = self.logs.write().await;
@@ -291,7 +316,8 @@ impl McpState {
 
         let cua_enabled = self.cua.is_enabled().await;
         let cua_tools_count = self.cua.tools_count().await;
-        let tools_count = tools_registry().len() + cua_tools_count;
+        let base_tools_count = tools_registry().len();
+        let tools_count = base_tools_count + cua_tools_count;
 
         McpStatus {
             running,
@@ -309,6 +335,7 @@ impl McpState {
             cua_enabled,
             cua_available: CuaMcpBridge::find_exe().is_some(),
             cua_tools_count,
+            base_tools_count,
             tools_count,
             cloudflared_available: find_cloudflared(paths).is_some(),
             last_error: self.last_error.lock().await.clone(),
@@ -316,6 +343,32 @@ impl McpState {
     }
 
     pub async fn start(
+        &self,
+        db: &Db,
+        paths: &Paths,
+        app: Option<&AppHandle>,
+    ) -> anyhow::Result<McpStatus> {
+        let _op = self.op_lock.lock().await;
+        self.start_locked(db, paths, app).await
+    }
+
+    async fn start_locked(
+        &self,
+        db: &Db,
+        paths: &Paths,
+        app: Option<&AppHandle>,
+    ) -> anyhow::Result<McpStatus> {
+        let res = self.start_inner(db, paths, app).await;
+        if res.is_err() {
+            if let Some(a) = app {
+                let st = self.status(db, paths).await;
+                let _ = a.emit("mcp-status", &st);
+            }
+        }
+        res
+    }
+
+    async fn start_inner(
         &self,
         db: &Db,
         paths: &Paths,
@@ -384,6 +437,9 @@ impl McpState {
             cfg.port,
             self.cua.clone(),
             self.logs.clone(),
+            Some(db.clone()),
+            app.cloned(),
+            Some(self.persona_tx.clone()),
         ));
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -515,7 +571,7 @@ impl McpState {
     }
 
     async fn stop_internal(&self, persist_off: bool) {
-        if let Some(r) = self.runtime.lock().await.take() {
+        if let Some(mut r) = self.runtime.lock().await.take() {
             let _ = r.shutdown_tx.send(true);
             if let Some(th) = r.tunnel {
                 th.stop().await;
@@ -523,7 +579,10 @@ impl McpState {
             if let Some(fp) = r.tailscale_funnel_port {
                 ts_disable_funnel(fp).await;
             }
-            let _ = tokio::time::timeout(Duration::from_secs(2), r.task).await;
+            if tokio::time::timeout(Duration::from_secs(2), &mut r.task).await.is_err() {
+                r.task.abort();
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
             self.push_log("🛑 내장 MCP 서버 및 터널을 중지했습니다.").await;
         }
         if self.cua.is_enabled().await {
@@ -533,6 +592,11 @@ impl McpState {
     }
 
     pub async fn stop(&self, db: &Db, paths: &Paths, app: Option<&AppHandle>) -> McpStatus {
+        let _op = self.op_lock.lock().await;
+        self.stop_locked(db, paths, app).await
+    }
+
+    async fn stop_locked(&self, db: &Db, paths: &Paths, app: Option<&AppHandle>) -> McpStatus {
         self.stop_internal(true).await;
         let mut cfg = Self::load_config(db);
         cfg.enabled = false;
@@ -542,6 +606,20 @@ impl McpState {
             let _ = a.emit("mcp-status", &st);
         }
         st
+    }
+
+    pub async fn toggle(
+        &self,
+        db: &Db,
+        paths: &Paths,
+        app: Option<&AppHandle>,
+    ) -> anyhow::Result<McpStatus> {
+        let _op = self.op_lock.lock().await;
+        if self.is_running_internal().await {
+            Ok(self.stop_locked(db, paths, app).await)
+        } else {
+            self.start_locked(db, paths, app).await
+        }
     }
 
     /// 종료 경로 전용 동기 정리 — 런타임 안에서 `block_on` 하지 않는다.
@@ -593,15 +671,27 @@ impl McpState {
     }
 }
 
-/// 앱 시작 시 `enabled && auto_start` 이면 백그라운드에서 MCP 서버를 자동 복원한다.
+/// 앱 시작 시 마지막 상태(`cfg.enabled == true`)를 기억해 MCP 서버를 자동 복원한다.
+/// 비정상 종료 직후 포트/터널이 아직 정리 중일 수 있어 최대 2회 재시도한다.
 pub fn spawn_autostart(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let db = app.state::<Db>();
         let paths = app.state::<Paths>();
         let mcp = app.state::<McpState>();
         let cfg = McpState::load_config(&db);
-        if cfg.enabled && cfg.auto_start {
-            let _ = mcp.start(&db, &paths, Some(&app)).await;
+        if !cfg.enabled {
+            return;
+        }
+        for attempt in 0..3 {
+            if mcp.is_running_internal().await {
+                return;
+            }
+            if mcp.start(&db, &paths, Some(&app)).await.is_ok() {
+                return;
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(1500 * (attempt + 1) as u64)).await;
+            }
         }
     });
 }
@@ -666,13 +756,9 @@ pub async fn mcp_toggle(
     mcp: State<'_, McpState>,
     app: AppHandle,
 ) -> Result<McpStatus, String> {
-    if mcp.is_running_internal().await {
-        Ok(mcp.stop(&db, &paths, Some(&app)).await)
-    } else {
-        mcp.start(&db, &paths, Some(&app))
-            .await
-            .map_err(|e| e.to_string())
-    }
+    mcp.toggle(&db, &paths, Some(&app))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -952,6 +1038,37 @@ pub async fn mcp_install_cua_driver(
     }
 }
 
+/// 페르소나 채팅/UI에서 안전 로컬 PC 도구를 즉시(0ms 네트워크 왕복) 실행한다.
+#[tauri::command]
+pub async fn mcp_run_pc_tool(
+    tool_name: String,
+    args: serde_json::Value,
+    db: State<'_, Db>,
+    paths: State<'_, Paths>,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    let allowed = matches!(
+        tool_name.as_str(),
+        "pc_get_active_context"
+            | "pc_capture_screen"
+            | "pc_system_info"
+            | "pc_media_control"
+            | "pc_open"
+            | "pc_clipboard"
+            | "pc_notify"
+            | "nyangsub_control"
+            | "persona_memory_save"
+            | "persona_memory_list"
+            | "pc_make_pptx"
+    );
+    if !allowed {
+        return Err(format!("UI 직접 실행이 허용되지 않은 도구입니다: {tool_name}"));
+    }
+    let cfg = McpState::load_config(&db);
+    let ws = PathBuf::from(cfg.workspace.trim());
+    Ok(tools::execute_tool(&tool_name, &args, &ws, &paths, Some(&db), Some(&app)).await)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,7 +1094,8 @@ mod tests {
             cua_enabled: false,
             cua_available: false,
             cua_tools_count: 0,
-            tools_count: 13,
+            base_tools_count: 25,
+            tools_count: 25,
             cloudflared_available: false,
             last_error: None,
         };

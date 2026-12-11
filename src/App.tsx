@@ -1,9 +1,10 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import pkg from "../package.json";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { PhysicalSize } from "@tauri-apps/api/dpi";
+import { LogicalSize, PhysicalSize } from "@tauri-apps/api/dpi";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   createColumnHelper,
@@ -35,6 +36,7 @@ import {
   IconLogs,
   IconMaximize,
   IconMinimize,
+  IconPersonaChat,
   IconPlay,
   IconQueue,
   IconRefresh,
@@ -46,6 +48,7 @@ import {
   IconUsers,
 } from "./Icons";
 import McpSettingsView, { type McpStatus } from "./McpSettingsView";
+import { PersonaChatView } from "./PersonaChatView";
 
 export type JobState =
   | "ingested"
@@ -231,11 +234,15 @@ interface ReviewReport {
 
 type ToastKind = "info" | "success" | "error";
 type QueueFilter = "all" | "active" | "running" | "done" | "issue";
-type NavTab = "queue" | "inbox" | "accounts" | "tools" | "mcp" | "logs" | "guide";
+type NavTab = "queue" | "inbox" | "persona" | "accounts" | "tools" | "mcp" | "logs" | "guide";
 
-const APP_VERSION = "0.6.1";
+const APP_VERSION = pkg.version;
 // 🎨 스킨 저장 키 (밝은 = 기본, 어두운 = 선택)
 const THEME_KEY = "nyangsub.theme";
+const FONT_KEY = "nyangsub.chatFontSize";
+
+type ChatTheme = "light" | "muse" | "issuemeter" | "dark";
+type ChatFontSize = "small" | "medium" | "large";
 // 🪟 창 크기·최대화 저장 키 (다음 실행 때 같은 크기로 열림)
 const WINDOW_KEY = "nyangsub.window";
 
@@ -303,6 +310,12 @@ const columnHelper = createColumnHelper<JobRow>();
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>("queue");
+  // [fix] 페르소나 탭은 한 번 열면 계속 마운트 유지(숨김)한다. MCP 도구 실행 중 다른 탭을
+  // 다녀와도 진행 상태·완료 답장이 유실되지 않도록.
+  const [personaMounted, setPersonaMounted] = useState(false);
+  useEffect(() => {
+    if (tab === "persona" && !personaMounted) setPersonaMounted(true);
+  }, [tab, personaMounted]);
   const [filter, setFilter] = useState<QueueFilter>("all");
   const [search, setSearch] = useState("");
   const [sorting, setSorting] = useState<SortingState>([]);
@@ -317,14 +330,45 @@ export default function App() {
   const [cmdIdx, setCmdIdx] = useState(0);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [chromeOptsOpen, setChromeOptsOpen] = useState(false);
+  const [navTooltip, setNavTooltip] = useState<{
+    label: string;
+    kbd?: string;
+    badge?: string;
+    top: number;
+    left: number;
+  } | null>(null);
+
+  useEffect(() => {
+    setNavTooltip(null);
+  }, [tab]);
+
+  const showNavTooltip = (
+    e: React.MouseEvent<HTMLElement> | React.FocusEvent<HTMLElement>,
+    label: string,
+    kbd?: string,
+    badge?: string
+  ) => {
+    if (tab !== "persona") return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    setNavTooltip({
+      label,
+      kbd,
+      badge,
+      top: rect.top + rect.height / 2,
+      left: rect.right + 12,
+    });
+  };
+  const hideNavTooltip = () => setNavTooltip(null);
 
   // 🎨 스킨(밝은 기본 / 이슈미터 / 어두운): html[data-theme] 로 CSS 토큰을 바꾸고 localStorage 에 유지
-  const [theme, setTheme] = useState<"light" | "issuemeter" | "dark">(() => {
+  const [theme, setTheme] = useState<ChatTheme>(() => {
     try {
       const saved = localStorage.getItem(THEME_KEY);
-      return saved === "dark" || saved === "issuemeter" ? saved : "light";
+      return saved === "dark" || saved === "issuemeter" || saved === "light" || saved === "muse"
+        ? (saved as ChatTheme)
+        : "muse";
     } catch {
-      return "light";
+      return "muse";
     }
   });
   useEffect(() => {
@@ -335,6 +379,24 @@ export default function App() {
       /* localStorage 불가 환경 무시 */
     }
   }, [theme]);
+
+  // 글자 크기(작게 14 / 기본 15.5 / 크게 17px): html[data-font] 로 --fs-base 를 바꾸고 localStorage 에 유지
+  const [fontSize, setFontSize] = useState<ChatFontSize>(() => {
+    try {
+      const saved = localStorage.getItem(FONT_KEY);
+      return saved === "small" || saved === "large" ? (saved as ChatFontSize) : "medium";
+    } catch {
+      return "medium";
+    }
+  });
+  useEffect(() => {
+    document.documentElement.dataset.font = fontSize;
+    try {
+      localStorage.setItem(FONT_KEY, fontSize);
+    } catch {
+      /* localStorage 불가 환경 무시 */
+    }
+  }, [fontSize]);
 
   const [events, setEvents] = useState<EventRow[]>([]);
   const [chrome, setChrome] = useState<ChromeStatus | null>(null);
@@ -409,14 +471,27 @@ export default function App() {
       } catch {
         saved = {};
       }
+      const MIN_LOGICAL_W = 980;
+      const MIN_LOGICAL_H = 620;
+      const getMinPhysical = async () => {
+        const scale = await win.scaleFactor().catch(() => 1);
+        return {
+          scale,
+          minW: Math.round(MIN_LOGICAL_W * scale),
+          minH: Math.round(MIN_LOGICAL_H * scale),
+        };
+      };
       const persist = async () => {
         try {
+          if (await win.isMinimized()) return;
           const max = await win.isMaximized();
           setMaximized(max);
           if (max) {
             localStorage.setItem(WINDOW_KEY, JSON.stringify({ ...saved, maximized: true }));
           } else {
             const sz = await win.innerSize();
+            const { minW, minH } = await getMinPhysical();
+            if (sz.width < minW - 8 || sz.height < minH - 8) return;
             saved = { w: sz.width, h: sz.height, maximized: false };
             localStorage.setItem(WINDOW_KEY, JSON.stringify(saved));
           }
@@ -426,10 +501,15 @@ export default function App() {
       };
       void (async () => {
         try {
+          await win.setMinSize(new LogicalSize(MIN_LOGICAL_W, MIN_LOGICAL_H)).catch(() => {});
           if (saved.maximized) {
             await win.maximize();
           } else if (saved.w && saved.h) {
-            await win.setSize(new PhysicalSize(saved.w, saved.h));
+            const { scale, minW, minH } = await getMinPhysical();
+            const isCorrupted = saved.w < 400 || saved.h < 300;
+            const targetW = isCorrupted ? Math.round(1320 * scale) : Math.max(saved.w, minW);
+            const targetH = isCorrupted ? Math.round(840 * scale) : Math.max(saved.h, minH);
+            await win.setSize(new PhysicalSize(targetW, targetH));
           }
         } catch {
           /* 복원 실패 시 기본 크기 유지 */
@@ -974,7 +1054,13 @@ export default function App() {
     [load, showToast, dismissToast]
   );
 
-  // 탐색기 드래그&드롭 (오버레이 피드백 포함)
+  const [personaDroppedFiles, setPersonaDroppedFiles] = useState<string[]>([]);
+  const tabRef = useRef<NavTab>(tab);
+  useEffect(() => {
+    tabRef.current = tab;
+  }, [tab]);
+
+  // 탐색기 드래그&드롭 (페르소나 탭이면 이미지 첨부로, 그 외엔 자막 작업 큐로 라우팅)
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     getCurrentWebview()
@@ -985,7 +1071,11 @@ export default function App() {
           setDragging(false);
         } else if (event.payload.type === "drop") {
           setDragging(false);
-          void ingest(event.payload.paths);
+          if (tabRef.current === "persona") {
+            setPersonaDroppedFiles(event.payload.paths);
+          } else {
+            void ingest(event.payload.paths);
+          }
         }
       })
       .then((u) => {
@@ -994,6 +1084,21 @@ export default function App() {
       .catch(() => {});
     return () => unlisten?.();
   }, [ingest]);
+
+  // 예약 리마인더(pc_notify) 전역 수신 → 어느 탭에 있어도 알림 토스트 표시
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen<{ title?: string; message?: string }>("persona-reminder", (ev) => {
+      const t = ev.payload.title || "페르소나 알림";
+      const m = ev.payload.message || "";
+      if (m) showToast(`🔔 ${t}: ${m}`, "success", 9000);
+    })
+      .then((u) => {
+        unlisten = u;
+      })
+      .catch(() => {});
+    return () => unlisten?.();
+  }, [showToast]);
 
   // 전역 키보드 단축키 (Ctrl+K 팔레트, F5 새로고침, Delete 선택 항목 제거, Ctrl+A 전체선택, Esc 전체해제)
   const tableRowsRef = useRef<{ original: JobRow }[]>([]);
@@ -1004,6 +1109,15 @@ export default function App() {
         setCmdQuery("");
         setCmdIdx(0);
         setCmdOpen((v) => !v);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "w") {
+        e.preventDefault();
+        void invoke("app_force_quit").catch(() => {
+          try {
+            void getCurrentWindow().close();
+          } catch {}
+        });
         return;
       }
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -1093,12 +1207,12 @@ export default function App() {
     try {
       const r = await invoke<ModelScanResult>("scan_models");
       showToast(
-        `모델 스캔: ${r.items.length}개 · 선택 ${r.chosen?.label ?? "없음"}${r.verified ? " · 적용됨" : ""}`,
+        `Gemini 모델 조회: ${r.items.length}개 · 선택 ${r.chosen?.label ?? "없음"}${r.verified ? " · 적용됨" : ""}`,
         "success"
       );
       await loadAccounts();
     } catch (e) {
-      showToast(`모델 스캔 실패: ${String(e)}`, "error");
+      showToast(`Gemini 모델 조회 실패: ${String(e)}`, "error");
     }
   }, [loadAccounts, showToast]);
 
@@ -1144,6 +1258,13 @@ export default function App() {
     [showToast]
   );
 
+  // 페르소나 채팅이 전용 Chrome을 잠수함으로 자동 기동한 뒤 헤더 칩 갱신용
+  const refreshChrome = useCallback(() => {
+    invoke<ChromeStatus>("chrome_status")
+      .then(setChrome)
+      .catch(() => {});
+  }, []);
+
   // Chrome 창 표시 모드: 보이기 / 숨기기 / 잠수함(Alt+Tab·작업 표시줄에서도 제외)
   const [chromeMode, setChromeMode] = useState<ChromeMode>("shown");
   // 자막 수신 후 Gemini 대화 자동 삭제 (설정에 저장, 기본 켜짐)
@@ -1182,7 +1303,10 @@ export default function App() {
       const applied = await invoke<string>("chrome_visibility_set", { mode: next });
       setChromeMode(applied as ChromeMode);
       if (chrome?.running) {
-        setChrome(await invoke<ChromeStatus>("chrome_status"));
+        // 상태 갱신 실패는 모드 저장 성공과 무관하므로 조용히 무시한다 (끊긴 CDP로 인한 10053 오탐 방지).
+        try {
+          setChrome(await invoke<ChromeStatus>("chrome_status"));
+        } catch {}
       }
       showToast(
         `Chrome 창: ${CHROME_MODE_LABEL[applied as ChromeMode] ?? applied}${
@@ -1609,8 +1733,8 @@ export default function App() {
 
       const kl = e.key.toLowerCase();
 
-      // 숫자 1~8: 좌측 탭 빠른 전환
-      if (e.key >= "1" && e.key <= "8") {
+      // 숫자 1~9: 좌측 탭 빠른 전환 (9=페르소나 채팅)
+      if (e.key >= "1" && e.key <= "9") {
         e.preventDefault();
         const map: Record<string, () => void> = {
           "1": () => { setTab("queue"); setFilter("all"); },
@@ -1621,6 +1745,7 @@ export default function App() {
           "6": () => setTab("mcp"),
           "7": () => setTab("logs"),
           "8": () => setTab("guide"),
+          "9": () => setTab("persona"),
         };
         map[e.key]?.();
         return;
@@ -1774,6 +1899,13 @@ export default function App() {
       void getCurrentWindow().close();
     } catch {}
   };
+  const onForceQuit = () => {
+    void invoke("app_force_quit").catch(() => {
+      try {
+        void getCurrentWindow().close();
+      } catch {}
+    });
+  };
 
   return (
     <div className="window-frame">
@@ -1788,20 +1920,6 @@ export default function App() {
         <div className="titlebar-spacer" data-tauri-drag-region />
 
         <div className="titlebar-widgets">
-          <button
-            className="chrome-pill"
-            onClick={() => {
-              setCmdQuery("");
-              setCmdIdx(0);
-              setCmdOpen(true);
-            }}
-            title="빠른 명령 팔레트 (Ctrl+K)"
-          >
-            <IconSearch size={12} />
-            <span>명령</span>
-            <span className="cmd-kbd" style={{ marginLeft: 2, padding: "0 4px", fontSize: 10 }}>Ctrl+K</span>
-          </button>
-
           {usage && (usage.current_pct != null || usage.weekly_pct != null) && (
             <div
               className={`usage-pill ${usageWarn ? "warn" : ""}`}
@@ -1860,18 +1978,22 @@ export default function App() {
           <button
             className="chrome-pill"
             onClick={() =>
-              setTheme((t) => (t === "light" ? "issuemeter" : t === "issuemeter" ? "dark" : "light"))
+              setTheme((t) =>
+                t === "muse" ? "light" : t === "light" ? "issuemeter" : t === "issuemeter" ? "dark" : "muse"
+              )
             }
             title={
-              theme === "light"
-                ? "이슈미터 스킨으로 전환"
-                : theme === "issuemeter"
-                  ? "어두운 스킨으로 전환"
-                  : "밝은 스킨으로 전환"
+              theme === "muse"
+                ? "기존 크림 스킨으로 전환"
+                : theme === "light"
+                  ? "이슈미터 스킨으로 전환"
+                  : theme === "issuemeter"
+                    ? "어두운 스킨으로 전환"
+                    : "뮤즈 스킨으로 전환"
             }
           >
-            <span>{theme === "light" ? "☀" : theme === "issuemeter" ? "◈" : "☾"}</span>
-            <span>{theme === "light" ? "밝게" : theme === "issuemeter" ? "이슈미터" : "어둡게"}</span>
+            <span>{theme === "muse" ? "◐" : theme === "light" ? "☀" : theme === "issuemeter" ? "◈" : "☾"}</span>
+            <span>{theme === "muse" ? "뮤즈" : theme === "light" ? "밝게" : theme === "issuemeter" ? "이슈미터" : "어둡게"}</span>
           </button>
         </div>
 
@@ -1887,22 +2009,43 @@ export default function App() {
           >
             {maximized ? <IconRestore /> : <IconMaximize />}
           </button>
-          <button className="caption-btn close" onClick={onClose} title="닫기" aria-label="닫기">
+          <button
+            className="caption-btn close"
+            onClick={onClose}
+            title="닫기 (MCP 가동 중엔 트레이로 숨김)"
+            aria-label="닫기"
+          >
             <IconClose />
+          </button>
+          <button
+            className="caption-btn force-close"
+            onClick={onForceQuit}
+            title="완전 종료 (트레이 없이 즉시 종료 · Ctrl+W)"
+            aria-label="완전 종료"
+          >
+            <svg width="16" height="12" viewBox="0 0 18 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+              <path d="M2 2.5 8 9.5M8 2.5 2 9.5M10 2.5 16 9.5M16 2.5 10 9.5" />
+            </svg>
           </button>
         </div>
       </header>
 
       {/* Main Shell: WinUI 3 NavigationView + Canvas */}
       <div className="shell-body">
-        <aside className="nav-pane">
+        <aside className={`nav-pane ${tab === "persona" ? "compact" : ""}`} onMouseLeave={hideNavTooltip}>
           <div className="nav-section-label">작업 공간</div>
           <button
             className={`nav-item ${tab === "queue" && filter !== "running" ? "active" : ""}`}
             onClick={() => {
+              hideNavTooltip();
               setTab("queue");
               setFilter("all");
             }}
+            onMouseEnter={(e) => showNavTooltip(e, "작업 큐", "1", stats.total > 0 ? String(stats.total) : undefined)}
+            onMouseLeave={hideNavTooltip}
+            onFocus={(e) => showNavTooltip(e, "작업 큐", "1", stats.total > 0 ? String(stats.total) : undefined)}
+            onBlur={hideNavTooltip}
+            aria-label="작업 큐"
           >
             <IconQueue />
             <span>작업 큐</span>
@@ -1911,67 +2054,150 @@ export default function App() {
           <button
             className={`nav-item ${tab === "queue" && filter === "running" ? "active" : ""}`}
             onClick={() => {
+              hideNavTooltip();
               setTab("queue");
               setFilter("running");
             }}
-            title="지금 실제로 처리 중인 작업만 보기"
+            onMouseEnter={(e) => showNavTooltip(e, "작업중", "2", stats.running > 0 ? String(stats.running) : undefined)}
+            onMouseLeave={hideNavTooltip}
+            onFocus={(e) => showNavTooltip(e, "작업중", "2", stats.running > 0 ? String(stats.running) : undefined)}
+            onBlur={hideNavTooltip}
+            title={tab === "persona" ? undefined : "지금 실제로 처리 중인 작업만 보기"}
+            aria-label="작업중"
           >
             <IconSpark />
             <span>작업중</span>
             <span className={`nav-badge ${stats.running > 0 ? "accent" : ""}`}>{stats.running}</span>
           </button>
-          <button className={`nav-item ${tab === "inbox" ? "active" : ""}`} onClick={() => setTab("inbox")}>
+          <button
+            className={`nav-item ${tab === "inbox" ? "active" : ""}`}
+            onClick={() => {
+              hideNavTooltip();
+              setTab("inbox");
+            }}
+            onMouseEnter={(e) => showNavTooltip(e, "완료 · 수신함", "3", stats.harvested > 0 ? String(stats.harvested) : undefined)}
+            onMouseLeave={hideNavTooltip}
+            onFocus={(e) => showNavTooltip(e, "완료 · 수신함", "3", stats.harvested > 0 ? String(stats.harvested) : undefined)}
+            onBlur={hideNavTooltip}
+            aria-label="완료 · 수신함"
+          >
             <IconInbox />
             <span>완료 · 수신함</span>
             <span className={`nav-badge ${stats.harvested > 0 ? "success" : ""}`}>{stats.harvested}</span>
           </button>
 
+          <div className="nav-section-label">페르소나</div>
+          <button
+            className={`nav-item ${tab === "persona" ? "active" : ""}`}
+            onClick={() => {
+              hideNavTooltip();
+              setTab("persona");
+            }}
+            onMouseEnter={(e) => showNavTooltip(e, "페르소나 채팅", "9")}
+            onMouseLeave={hideNavTooltip}
+            onFocus={(e) => showNavTooltip(e, "페르소나 채팅", "9")}
+            onBlur={hideNavTooltip}
+            title={tab === "persona" ? undefined : "영화 Her 감성의 1:1 페르소나 티키타카 채팅방"}
+            aria-label="페르소나 채팅"
+          >
+            <IconPersonaChat />
+            <span>페르소나 채팅</span>
+          </button>
+
           <div className="nav-section-label">관리</div>
-          <button className={`nav-item ${tab === "accounts" ? "active" : ""}`} onClick={() => setTab("accounts")}>
+          <button
+            className={`nav-item ${tab === "accounts" ? "active" : ""}`}
+            onClick={() => {
+              hideNavTooltip();
+              setTab("accounts");
+            }}
+            onMouseEnter={(e) => showNavTooltip(e, "계정 · 스킬", "4")}
+            onMouseLeave={hideNavTooltip}
+            onFocus={(e) => showNavTooltip(e, "계정 · 스킬", "4")}
+            onBlur={hideNavTooltip}
+            aria-label="계정 · 스킬"
+          >
             <IconUsers />
             <span>계정 · 스킬</span>
           </button>
-          <button className={`nav-item ${tab === "tools" ? "active" : ""}`} onClick={() => setTab("tools")}>
+          <button
+            className={`nav-item ${tab === "tools" ? "active" : ""}`}
+            onClick={() => {
+              hideNavTooltip();
+              setTab("tools");
+            }}
+            onMouseEnter={(e) => showNavTooltip(e, "도구", "5")}
+            onMouseLeave={hideNavTooltip}
+            onFocus={(e) => showNavTooltip(e, "도구", "5")}
+            onBlur={hideNavTooltip}
+            aria-label="도구"
+          >
             <IconTools />
             <span>도구</span>
           </button>
           <button
             className={`nav-item ${tab === "mcp" ? "active" : ""}`}
-            onClick={() => setTab("mcp")}
-            title="내장 MCP 서버 및 PC 원격 관리 설정"
+            onClick={() => {
+              hideNavTooltip();
+              setTab("mcp");
+            }}
+            onMouseEnter={(e) => showNavTooltip(e, "MCP 서버", "6", mcpStatus?.running ? "ON" : undefined)}
+            onMouseLeave={hideNavTooltip}
+            onFocus={(e) => showNavTooltip(e, "MCP 서버", "6", mcpStatus?.running ? "ON" : undefined)}
+            onBlur={hideNavTooltip}
+            title={tab === "persona" ? undefined : "내장 MCP 서버 및 PC 원격 관리 설정"}
+            aria-label="MCP 서버"
           >
             <IconServer />
             <span>MCP 서버</span>
             {mcpStatus?.running && <span className="nav-badge success">ON</span>}
           </button>
-          <button className={`nav-item ${tab === "logs" ? "active" : ""}`} onClick={() => setTab("logs")}>
+          <button
+            className={`nav-item ${tab === "logs" ? "active" : ""}`}
+            onClick={() => {
+              hideNavTooltip();
+              setTab("logs");
+            }}
+            onMouseEnter={(e) => showNavTooltip(e, "활동 로그", "7")}
+            onMouseLeave={hideNavTooltip}
+            onFocus={(e) => showNavTooltip(e, "활동 로그", "7")}
+            onBlur={hideNavTooltip}
+            aria-label="활동 로그"
+          >
             <IconLogs />
             <span>활동 로그</span>
           </button>
-          <button className={`nav-item ${tab === "guide" ? "active" : ""}`} onClick={() => setTab("guide")}>
+          <button
+            className={`nav-item ${tab === "guide" ? "active" : ""}`}
+            onClick={() => {
+              hideNavTooltip();
+              setTab("guide");
+            }}
+            onMouseEnter={(e) => showNavTooltip(e, "사용 설명서", "8")}
+            onMouseLeave={hideNavTooltip}
+            onFocus={(e) => showNavTooltip(e, "사용 설명서", "8")}
+            onBlur={hideNavTooltip}
+            aria-label="사용 설명서"
+          >
             <IconBook />
             <span>사용 설명서</span>
           </button>
 
-          <div className="nav-section-label">유지 관리</div>
-          <button
-            className="nav-item nav-tool"
-            onClick={() => void clearCompleted()}
-            disabled={stats.done === 0}
-            title="완료·취소·건너뜀 상태의 작업을 큐 목록에서 일괄 정리합니다 (원본/자막 파일은 삭제되지 않음)"
-          >
-            <IconBroom />
-            <span>완료큐 정리</span>
-            {stats.done > 0 && <span className="nav-badge">{stats.done}</span>}
-          </button>
-          <button className="nav-item nav-tool" onClick={() => void sweep()} title="사용하지 않는 임시 MP3 캐시 삭제">
-            <IconBroom />
-            <span>캐시 정리</span>
-          </button>
-          <button className="nav-item nav-tool" onClick={() => void reconcile()} title="재시작 후 중단된 작업 재조정">
-            <IconRefresh />
-            <span>재연결</span>
-          </button>
+          {navTooltip && tab === "persona" && (
+            <div
+              className="nav-rail-tooltip"
+              role="tooltip"
+              style={{ top: navTooltip.top, left: navTooltip.left }}
+            >
+              <span className="nav-rail-tooltip-label">{navTooltip.label}</span>
+              {navTooltip.badge && (
+                <span className={`nav-rail-tooltip-badge ${navTooltip.badge === "ON" ? "on" : ""}`}>
+                  {navTooltip.badge}
+                </span>
+              )}
+              {navTooltip.kbd && <kbd className="nav-rail-tooltip-kbd">{navTooltip.kbd}</kbd>}
+            </div>
+          )}
 
           <div className="nav-spacer" />
 
@@ -1986,8 +2212,8 @@ export default function App() {
               <button className="btn sm" onClick={() => void openChrome(true)}>
                 로그인 열기
               </button>
-              <button className="btn sm danger" onClick={() => void closeChrome()} disabled={!chrome?.running}>
-                종료
+              <button className="btn sm danger" onClick={() => void closeChrome()} disabled={!chrome?.running} title="전용 Chrome 엔진만 종료합니다">
+                크롬종료
               </button>
             </div>
             <button
@@ -2023,8 +2249,9 @@ export default function App() {
                   style={{ gridColumn: "1 / -1" }}
                   onClick={() => void scanModels()}
                   disabled={!chrome?.running}
+                  title="Gemini 웹에서 사용 가능한 모델 목록을 불러와 선택 전략을 적용합니다"
                 >
-                  모델 스캔
+                  Gemini 모델 조회
                 </button>
               </div>
             )}
@@ -2472,9 +2699,25 @@ export default function App() {
                     className="btn"
                     onClick={() => void clearCompleted()}
                     disabled={stats.done === 0}
+                    title="완료·취소·건너뜀 상태의 작업을 큐 목록에서 일괄 정리합니다 (원본/자막 파일은 삭제되지 않음)"
                   >
                     <IconBroom /> 완료큐 정리
                     {stats.done > 0 && <span className="btn-count">{stats.done}</span>}
+                  </button>
+                  <div className="cmd-divider" />
+                  <button
+                    className="btn"
+                    onClick={() => void sweep()}
+                    title="사용하지 않는 임시 MP3 캐시 삭제 (10분마다 자동 정리됨)"
+                  >
+                    <IconBroom /> 캐시 정리
+                  </button>
+                  <button
+                    className="btn"
+                    onClick={() => void reconcile()}
+                    title="중단된 작업·MP3 상태 재점검 (앱 시작 시 자동 실행됨)"
+                  >
+                    <IconRefresh /> 재연결
                   </button>
                 </div>
               </div>
@@ -2605,8 +2848,13 @@ export default function App() {
                         }
                       }}
                     />
-                    <button className="btn" onClick={() => void scanModels()} disabled={!chrome?.running}>
-                      모델 스캔
+                    <button
+                      className="btn"
+                      onClick={() => void scanModels()}
+                      disabled={!chrome?.running}
+                      title="Gemini 웹에서 사용 가능한 모델 목록을 불러와 선택 전략을 적용합니다"
+                    >
+                      Gemini 모델 조회
                     </button>
                   </div>
                 </div>
@@ -2936,6 +3184,35 @@ export default function App() {
             </>
           )}
 
+          {/* [fix] 숨김 유지(hidden) 시에도 .canvas 의 flex 자식을 그대로 채우도록 래퍼에 flex:1 을 준다.
+              (래퍼가 일반 block 이면 persona-shell 이 높이를 못 받아 채팅창이 중간에 붕 뜬다) */}
+          <div
+            style={{
+              display: tab === "persona" ? "flex" : "none",
+              flex: 1,
+              minHeight: 0,
+            }}
+          >
+            {(tab === "persona" || personaMounted) && (
+              <PersonaChatView
+                onToast={showToast}
+                mcpStatus={mcpStatus}
+                chrome={chrome}
+                onOpenMcp={() => setTab("mcp")}
+                onToggleMcp={toggleMcpServer}
+                onOpenChrome={openChrome}
+                onRefreshChrome={refreshChrome}
+                fontSize={fontSize}
+                onFontSizeChange={setFontSize}
+                theme={theme}
+                onThemeChange={setTheme}
+                onOpenUrl={openUrl}
+                droppedFiles={personaDroppedFiles}
+                onConsumeDroppedFiles={() => setPersonaDroppedFiles([])}
+              />
+            )}
+          </div>
+
           {tab === "mcp" && (
             <McpSettingsView
               status={mcpStatus}
@@ -2991,11 +3268,49 @@ export default function App() {
               <div className="view-header">
                 <div className="view-header-top">
                   <h1 className="view-title">사용 설명서</h1>
-                  <span className="view-subtitle">냥자막이 자막을 만드는 방식과 작업 상태 읽는 법</span>
+                  <span className="view-subtitle">자막 생성 파이프라인 · 페르소나 채팅 · 단축키 안내</span>
                 </div>
               </div>
 
               <div className="page-scroll">
+                <div className="card">
+                  <div className="card-head">
+                    <IconPersonaChat size={15} /> 페르소나 채팅 (1:1 티키타카 · PC 제어 · 장기 기억)
+                  </div>
+                  <div className="guide-kv">
+                    <span className="k">대화 시작 · 목록</span>
+                    <span className="v">
+                      좌측 레일 <span className="guide-code">9</span>번으로 이동합니다. 대화목록은 항상 열려 있으며,
+                      상단 <span className="guide-code">+</span> 버튼에서 사만다 등 프리셋을 고르거나 나만의 페르소나를 직접 만들어 영구 저장할 수 있습니다.
+                      추가 API 비용 없이 전용 Chrome(잠수함 모드)의 Gemini 채널로 실시간 스트리밍 대화를 이어갑니다.
+                    </span>
+                    <span className="k">4분할 폭 조절</span>
+                    <span className="v">
+                      <strong>[대화목록 ↔ 채팅]</strong>, <strong>[채팅 ↔ 우측 설정]</strong> 경계선을 마우스로 드래그해 패널 폭을 자유롭게 조절할 수 있습니다.
+                      경계선을 더블클릭하면 기본 폭으로 복원되며 조절한 폭은 자동 저장됩니다.
+                    </span>
+                    <span className="k">하단 + 도구 팔레트</span>
+                    <span className="v">
+                      입력창 왼쪽 <span className="guide-code">+</span> 버튼에 마우스를 올리면
+                      <strong> ⚡ MCP PC 도구(자동/강제 ON/끄기) · 👁️ 현재 PC 화면 공유 · 🎨 분위기 이미지 요청 · 🖼️ 사진 첨부(Ctrl+V·드래그&amp;드롭) · 🔊 답장 자동 음성읽기</strong>를 선택할 수 있습니다.
+                      켜진 옵션만 입력창 위에 칩으로 표시되며 클릭 한 번으로 끌 수 있고, 우측 마이크 버튼으로 한국어 음성 입력도 가능합니다.
+                    </span>
+                    <span className="k">작업 중 예약 전송</span>
+                    <span className="v">
+                      페르소나가 답변하거나 MCP PC 도구를 실행하는 동안에도 입력창이 잠기지 않습니다.
+                      다음 메시지를 미리 쓰고 <span className="guide-code">Enter</span>를 누르면 <strong>⏳ 대기열</strong>에 예약되어 현재 작업이 끝나자마자 자동으로 이어서 전송됩니다.
+                      (대기 칩 클릭=입력창으로 되돌려 수정 · <span className="guide-code">×</span>=예약 취소 · <span className="guide-code">⏹</span>=현재 작업 중단)
+                    </span>
+                    <span className="k">우측 설정 패널</span>
+                    <span className="v">
+                      상단 <strong>⚙ 설정</strong>에서 열 수 있으며, 구름이 상태 카드는 설정 공간을 넓게 쓰기 위해 기본 컴팩트형으로 표시됩니다(아바타·<span className="guide-code">▾</span> 클릭 시 펼치기).
+                      <br />· <strong>🎭 입히기</strong>: 글자 크기 · 4종 스킨(뮤즈·기존 크림·이슈미터·어둡게) · 내 호칭 · 대화 도중 페르소나 갈아입히기 · 성격/말투/호흡/테마 색상
+                      <br />· <strong>⚡ PC·속도</strong>: MCP 모드(자동/항상/끄기) · 권한 자동 허용 · 응답 속도 · Gemini AI 음성(TTS) 설정
+                      <br />· <strong>🧠 기억</strong>: 페르소나가 기억할 사실 추가/관리 · 대화가 길어졌을 때 <em>기억 압축 &amp; 새 세션</em>으로 속도 회복
+                    </span>
+                  </div>
+                </div>
+
                 <div className="card">
                   <div className="card-head">
                     <IconSpark size={15} /> 자막은 이렇게 만들어집니다
@@ -3141,8 +3456,10 @@ export default function App() {
                     <span className="v">팟플 추적 토글(P) · 폴더 열기(O) · 자막 VAD 검수(V) · 완료큐 정리(T)</span>
                     <span className="k"><span className="guide-code">↑↓</span> · <span className="guide-code">J/K</span> · <span className="guide-code">Space</span></span>
                     <span className="v">목록 이동 · Space로 다중 선택 토글 · Enter로 재생</span>
-                    <span className="k"><span className="guide-code">/</span> · <span className="guide-code">1~8</span> · <span className="guide-code">Ctrl+K</span></span>
-                    <span className="v">검색창 포커스(/) · 탭 빠른 이동(1~8, 6=MCP 서버) · 명령 팔레트(Ctrl+K)</span>
+                    <span className="k"><span className="guide-code">/</span> · <span className="guide-code">1~9</span> · <span className="guide-code">Ctrl+K</span></span>
+                    <span className="v">검색창 포커스(/) · 탭 빠른 이동(1~9, 6=MCP 서버, 9=페르소나 채팅) · 명령 팔레트(Ctrl+K)</span>
+                    <span className="k"><span className="guide-code">Ctrl+W</span> · <span className="guide-code">××</span></span>
+                    <span className="v">트레이로 숨기지 않고 MCP·DB 정리 후 앱 즉시 완전 종료 (일반 × 버튼은 MCP 가동 시 트레이 숨김)</span>
                   </div>
                 </div>
               </div>
@@ -3312,8 +3629,14 @@ export default function App() {
           <div className="empty-icon" style={{ width: 60, height: 60 }}>
             <IconFolderPlus size={28} />
           </div>
-          <div className="drop-overlay-title">여기에 파일 또는 폴더를 놓으세요</div>
-          <div className="drop-overlay-sub">미디어 파일을 자동으로 스캔해 작업 큐에 추가합니다</div>
+          <div className="drop-overlay-title">
+            {tab === "persona" ? "여기에 이미지를 놓으세요" : "여기에 파일 또는 폴더를 놓으세요"}
+          </div>
+          <div className="drop-overlay-sub">
+            {tab === "persona"
+              ? "페르소나 채팅 입력창에 사진이 바로 첨부됩니다"
+              : "미디어 파일을 자동으로 스캔해 작업 큐에 추가합니다"}
+          </div>
         </div>
       )}
 
@@ -3448,14 +3771,18 @@ export default function App() {
           {
             id: "theme",
             label:
-              theme === "light"
-                ? "스킨 전환: 이슈미터 (현재: 밝게)"
-                : theme === "issuemeter"
-                  ? "스킨 전환: 어둡게 (현재: 이슈미터)"
-                  : "스킨 전환: 밝게 (현재: 어둡게)",
-            kbd: "",
+              theme === "muse"
+                ? "스킨 전환: 밝게 (현재: 뮤즈)"
+                : theme === "light"
+                  ? "스킨 전환: 이슈미터 (현재: 밝게)"
+                  : theme === "issuemeter"
+                    ? "스킨 전환: 어둡게 (현재: 이슈미터)"
+                    : "스킨 전환: 뮤즈 (현재: 어둡게)",
+            kbd: "", 
             run: () =>
-              setTheme((t) => (t === "light" ? "issuemeter" : t === "issuemeter" ? "dark" : "light")),
+              setTheme((t) =>
+                t === "muse" ? "light" : t === "light" ? "issuemeter" : t === "issuemeter" ? "dark" : "muse"
+              ),
             disabled: false,
           },
           { id: "chrome", label: chrome?.running ? "Chrome 창 모드 전환 (보이기/숨기기/잠수함)" : "Chrome 로그인 창 열기", kbd: "", run: () => (chrome?.running ? void toggleVisible() : void openChrome(true)), disabled: false },
@@ -3469,6 +3796,7 @@ export default function App() {
           { id: "tab-mcp", label: "이동: MCP 서버 설정", kbd: "6", run: () => setTab("mcp"), disabled: false },
           { id: "tab-logs", label: "이동: 활동 로그", kbd: "7", run: () => setTab("logs"), disabled: false },
           { id: "tab-guide", label: "이동: 사용 설명서", kbd: "8", run: () => setTab("guide"), disabled: false },
+          { id: "tab-persona", label: "이동: 페르소나 채팅", kbd: "9", run: () => setTab("persona"), disabled: false },
           { id: "sel-all", label: "작업 큐 전체 선택", kbd: "Ctrl+A", run: () => { setTab("queue"); setSelectedIds(tableRows.map((r) => r.original.id)); }, disabled: tableRows.length === 0 },
           { id: "sweep", label: "임시 MP3 캐시 정리", kbd: "", run: () => void sweep(), disabled: false },
         ];

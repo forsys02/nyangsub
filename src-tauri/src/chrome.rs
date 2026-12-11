@@ -35,6 +35,11 @@ pub struct ChromeSession {
     /// 잠수함 스타일을 적용할 Chrome 최상위 창 핸들 (1회 탐색 후 캐시)
     hwnd: Option<isize>,
     pub profile_dir: Option<String>,
+    /// 창이 없을 때 저장만 된 표시 모드 (다음 Chrome 기동 시 적용)
+    pub pending_mode: Option<String>,
+    /// 페르소나 채팅 전용 탭 (자막 작업 탭과 완전 분리)
+    persona_target_id: Option<String>,
+    persona_session_id: Option<String>,
 }
 
 impl Drop for ChromeSession {
@@ -106,8 +111,31 @@ pub async fn chrome_visibility_set(
     db.set_setting("chrome_visible", mode_setting(&mode))
         .map_err(|e| e.to_string())?;
     let mut s = state.inner.lock().await;
-    if s.cdp.is_some() {
-        s.set_mode(&mode).await.map_err(|e| e.to_string())?;
+    // [fix] 설정값 저장은 항상 성공으로 처리한다. 창이 있으면 즉시 적용하고,
+    // 창이 없거나 CDP 연결이 끊겼으면(10053 등) 에러를 내지 않고 대기 상태로 남겨
+    // 다음에 Chrome이 열릴 때 저장된 모드를 적용한다.
+    let alive = match s.cdp.as_ref() {
+        Some(_) => s.eval("1").await.is_ok(),
+        None => false,
+    };
+    if alive {
+        if s.set_mode(&mode).await.is_ok() {
+            // 즉시 적용에 성공했으면 이전 대기 모드는 소멸한다.
+            s.pending_mode = None;
+        } else {
+            // 적용 도중 연결이 끊겼으면 대기 상태로 전환하고 죽은 CDP를 비운다.
+            s.pending_mode = Some(mode.clone());
+            s.cdp = None;
+            s.persona_target_id = None;
+            s.persona_session_id = None;
+        }
+    } else {
+        if s.cdp.is_some() {
+            s.cdp = None;
+            s.persona_target_id = None;
+            s.persona_session_id = None;
+        }
+        s.pending_mode = Some(mode.clone());
     }
     Ok(mode)
 }
@@ -120,9 +148,23 @@ pub async fn chrome_launch(
 ) -> Result<ChromeStatus, String> {
     let mut s = state.inner.lock().await;
     s.ensure(&paths, visible).await.map_err(|e| e.to_string())?;
-    s.navigate("https://gemini.google.com/app")
+    // [로그인 열기] 등 명시적 표시 요청 시 이미 실행·잠수함·화면밖이던 창도 반드시 화면 중앙·전면으로 복원
+    if visible {
+        let _ = s.set_mode("shown").await;
+        // 명시적 표시 요청이 대기 중이던 모드보다 우선한다.
+        s.pending_mode = None;
+    }
+    let cur = s
+        .eval("location.href")
         .await
-        .map_err(|e| e.to_string())?;
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    if !cur.contains("gemini.google.com") {
+        s.navigate("https://gemini.google.com/app")
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     s.status().await.map_err(|e| e.to_string())
 }
 
@@ -178,6 +220,14 @@ pub async fn chrome_status(
     if !s.is_running() {
         s.attach_existing(&paths).await;
     }
+    // 창이 없을 때 저장만 된 모드가 있으면, 복원된 Chrome에 지금 적용한다.
+    if s.is_running() {
+        if let Some(m) = s.pending_mode.take() {
+            if s.set_mode(&m).await.is_err() {
+                s.pending_mode = Some(m);
+            }
+        }
+    }
     s.status().await.map_err(|e| e.to_string())
 }
 
@@ -194,19 +244,52 @@ impl ChromeSession {
             return;
         };
         if let Ok(ws) = wait_page_ws(port, Duration::from_secs(2)).await {
-            if let Ok(cdp) = Cdp::connect(&ws).await {
+            if let Ok(mut cdp) = Cdp::connect(&ws).await {
+                // 실제 창 위치·잠수함 상태를 읽어 visible/submarine 을 정확히 복원한다.
+                let mut real_visible = true;
+                if let Ok(info) = cdp.cmd("Target.getTargetInfo", json!({})).await {
+                    if let Some(tid) = info
+                        .get("targetInfo")
+                        .and_then(|t| t.get("targetId"))
+                        .and_then(|t| t.as_str())
+                    {
+                        if let Ok(win) = cdp
+                            .cmd("Browser.getWindowForTarget", json!({ "targetId": tid }))
+                            .await
+                        {
+                            let left = win
+                                .pointer("/bounds/left")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            let state = win
+                                .pointer("/bounds/windowState")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("normal");
+                            if left < -500 || state == "minimized" {
+                                real_visible = false;
+                            }
+                        }
+                    }
+                }
                 self.cdp = Some(cdp);
                 self.port = Some(port);
                 self.profile_dir = Some(profile.to_string_lossy().to_string());
-                // 기존에 떠 있던 창은 사용자가 보던 상태로 간주한다 (숨김 여부는 Win32 없이 판별 불가).
-                self.visible = true;
+                self.visible = real_visible;
+                if let Some(hwnd) = self.chrome_hwnd() {
+                    self.submarine = crate::winwindow::is_submarine(hwnd);
+                    if self.submarine {
+                        self.visible = false;
+                    }
+                }
             }
         }
     }
 
     pub async fn ensure(&mut self, paths: &Paths, visible: bool) -> anyhow::Result<()> {
         if self.cdp.is_some() {
-            self.set_visible(visible).await?;
+            if self.visible != visible {
+                self.set_visible(visible).await?;
+            }
             return Ok(());
         }
         let exe = config::chrome_exe().ok_or_else(|| anyhow::anyhow!("Chrome 미설치"))?;
@@ -237,7 +320,13 @@ impl ChromeSession {
                 "--no-default-browser-check",
                 "--hide-crash-restore-bubble",
                 "--disable-session-crashed-bubble",
-                "--disable-features=Translate,MediaRouter",
+                // [fix] CalculateNativeWinOcclusion: 화면 밖(잠수함) 창을 Chrome 이 '가려짐'으로 판정해
+                //   모든 탭을 hidden 으로 만들면 Gemini 가 전송 버튼/Enter 를 무시한다(첫 메시지 실패 원인).
+                "--disable-features=Translate,MediaRouter,CalculateNativeWinOcclusion",
+                // [fix] 숨김/가려짐 창에서도 렌더러·타이머를 백그라운드로 강등하지 않는다.
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-background-timer-throttling",
                 "--window-size=1280,900",
             ])
             .arg(format!("--window-position={pos}"))
@@ -255,6 +344,130 @@ impl ChromeSession {
         let ws = wait_page_ws(port, Duration::from_secs(30)).await?;
         self.cdp = Some(Cdp::connect(&ws).await?);
         Ok(())
+    }
+
+    /// 이미 실행 중인 Chrome 의 현재 표시 모드(표시/숨김/잠수함)를 건드리지 않고 연결만 보장한다.
+    /// 새로 띄울 때만 `default_mode` ("shown" | "hidden" | "submarine") 를 적용한다.
+    pub async fn ensure_keep_mode(
+        &mut self,
+        paths: &Paths,
+        default_mode: &str,
+    ) -> anyhow::Result<()> {
+        if self.cdp.is_some() {
+            // 소켓이 살아있는지 초경량 체크; 끊겼으면 재연결
+            if self.eval("1").await.is_ok() {
+                // 살아있으면 대기 중이던 모드를 지금 적용한다 (실패 시 대기 유지).
+                if let Some(m) = self.pending_mode.take() {
+                    if self.set_mode(&m).await.is_err() {
+                        self.pending_mode = Some(m);
+                    }
+                }
+                return Ok(());
+            }
+            self.cdp = None;
+            self.persona_target_id = None;
+            self.persona_session_id = None;
+        }
+        // 창이 없을 때 저장만 된 모드가 있으면 그 모드가 기본값보다 우선한다.
+        let mode = self
+            .pending_mode
+            .take()
+            .unwrap_or_else(|| default_mode.to_string());
+        let want_visible = mode == "shown";
+        self.ensure(paths, want_visible).await?;
+        if mode == "submarine" && !self.submarine {
+            self.apply_submarine(true);
+        }
+        Ok(())
+    }
+
+    /// 페르소나 채팅용 자동 기동: 이미 떠 있으면 표시 모드를 건드리지 않고,
+    /// 안 떠 있으면 잠수함 모드로 조용히 띄운다 (첫 대화 시 손 안 가게).
+    /// CDP가 끊긴 상태면 잠수함으로 다시 띄운다. 로그인 창은 열지 않는다.
+    pub async fn ensure_for_persona(&mut self, paths: &Paths) -> anyhow::Result<()> {
+        // ensure_keep_mode는 CDP가 살아있으면 즉시 Ok로 돌아가 모드를 건드리지 않고,
+        // 안 떠 있거나 끊겼을 때만 (대기 모드가 없으면 잠수함으로) 새로 띄운다.
+        self.ensure_keep_mode(paths, "submarine").await?;
+        // [fix] 페르소나 채팅은 단독 앱처럼 보여야 한다: 이미 '보임(shown)' 으로 떠 있던
+        //   Chrome 도 채팅 전에는 잠수함으로 되돌려 브라우저 창이 절대 나타나지 않게 한다.
+        //   (창을 다시 보고 싶으면 헤더의 Chrome 칩으로 직접 토글)
+        if self.cdp.is_some() && (self.visible || !self.submarine) {
+            self.pending_mode = None;
+            let _ = self.set_mode("submarine").await;
+        }
+        Ok(())
+    }
+
+    /// 페르소나 채팅 전용 탭(Target)을 확보하고 flatten `sessionId` 를 돌려준다.
+    /// `activate=true` 면 Chrome 내부에서 해당 탭을 활성 탭으로 전환한다(창이 숨김/잠수함이면 OS 포커스는 안 뺏음).
+    /// (비활성 hidden 탭에서는 Quill/Enter 입력이 무시되므로 전송 직전 반드시 활성화해야 한다)
+    pub async fn ensure_persona_tab(&mut self, activate: bool) -> anyhow::Result<String> {
+        if let Some(sid) = self.persona_session_id.clone() {
+            let alive = match self.cdp.as_mut() {
+                Some(cdp) => cdp.eval_in("location.href", &sid).await.is_ok(),
+                None => false,
+            };
+            if alive {
+                if activate {
+                    if let (Some(cdp), Some(tid)) = (self.cdp.as_mut(), self.persona_target_id.clone()) {
+                        let _ = cdp
+                            .cmd("Target.activateTarget", json!({ "targetId": tid }))
+                            .await;
+                    }
+                }
+                return Ok(sid);
+            }
+            self.persona_session_id = None;
+            self.persona_target_id = None;
+        }
+        let cdp = self.cdp.as_mut().ok_or_else(|| anyhow::anyhow!("Chrome 미실행"))?;
+        let created = cdp
+            .cmd(
+                "Target.createTarget",
+                json!({ "url": "https://gemini.google.com/app", "background": !activate }),
+            )
+            .await?;
+        let target_id = created
+            .get("targetId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("페르소나 전용 탭 생성 실패"))?
+            .to_string();
+        if activate {
+            let _ = cdp
+                .cmd("Target.activateTarget", json!({ "targetId": target_id }))
+                .await;
+        }
+        let attached = cdp
+            .cmd(
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+            )
+            .await?;
+        let sid = attached
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("페르소나 전용 탭 연결 실패"))?
+            .to_string();
+        self.persona_target_id = Some(target_id);
+        self.persona_session_id = Some(sid.clone());
+        Ok(sid)
+    }
+
+    /// 서브 타겟(페르소나 전용 탭)을 지정 URL 로 빠르게 이동한다 (120ms 폴링).
+    pub async fn navigate_in(&mut self, session_id: &str, url: &str) -> anyhow::Result<()> {
+        let cdp = self.cdp.as_mut().ok_or_else(|| anyhow::anyhow!("Chrome 미실행"))?;
+        cdp.cmd_in("Page.navigate", json!({ "url": url }), session_id)
+            .await?;
+        for _ in 0..250 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if let Ok(v) = cdp.eval_in("document.readyState", session_id).await {
+                match v.as_str() {
+                    Some("complete") | Some("interactive") => return Ok(()),
+                    _ => {}
+                }
+            }
+        }
+        anyhow::bail!("페이지 로드 타임아웃: {url}")
     }
 
     pub async fn navigate(&mut self, url: &str) -> anyhow::Result<()> {
@@ -320,11 +533,15 @@ impl ChromeSession {
             }),
         )
         .await?;
+        if visible {
+            let _ = cdp.cmd("Page.bringToFront", json!({})).await;
+        }
         self.visible = visible;
         if visible {
-            // 보이기 = 일반 창이어야 하므로 잠수함 스타일을 해제한다.
-            if self.submarine {
-                self.apply_submarine(false);
+            // 보이기 = 일반 창이어야 하므로 기존 잠수함 스타일(재부착 포함)을 항상 해제하고 전면 복원한다.
+            self.apply_submarine(false);
+            if let Some(hwnd) = self.chrome_hwnd() {
+                crate::winwindow::bring_to_front(hwnd);
             }
         } else if self.submarine {
             // 숨김 상태에서도 잠수함 모드는 유지한다 (Alt+Tab 목록 갱신 포함).
@@ -380,10 +597,12 @@ impl ChromeSession {
     }
 
     pub async fn login_state(&mut self) -> anyhow::Result<String> {
+        // [fix] 페르소나 탭이 있으면 그 탭 기준으로 로그인 상태를 판정한다.
+        //   기존엔 브라우저 기본 타깃(about:blank 등)을 검사해 정상 로그인 상태에서도
+        //   'unknown' 이 나와 UI 에 "로그인 필요" 칩이 계속 남았다.
+        let persona_sid = self.persona_session_id.clone();
         let cdp = self.cdp.as_mut().ok_or_else(|| anyhow::anyhow!("Chrome 미실행"))?;
-        let v = cdp
-            .eval(
-                r#"(function(){
+        let js = r#"(function(){
                     const href = location.href;
                     if (href.includes('accounts.google.com')) return 'login_required';
                     const els = [...document.querySelectorAll('a, button')];
@@ -395,9 +614,12 @@ impl ChromeSession {
                     if (signIn || text.includes('로그인하세요') || /sign in to/i.test(text)) return 'login_required';
                     const composer = !!document.querySelector('div[contenteditable="true"], textarea');
                     return composer ? 'logged_in' : 'unknown';
-                })()"#,
-            )
-            .await?;
+                })()"#;
+        let v = match persona_sid {
+            Some(sid) => cdp.eval_in(js, &sid).await.ok(),
+            None => cdp.eval(js).await.ok(),
+        }
+        .unwrap_or(Value::Null);
         Ok(v.as_str().unwrap_or("unknown").to_string())
     }
 
@@ -440,6 +662,8 @@ impl ChromeSession {
         self.cdp = None;
         self.port = None;
         self.hwnd = None;
+        self.persona_target_id = None;
+        self.persona_session_id = None;
     }
 
     /// CDP Browser.close 로 정상 종료 → 쿠키/세션이 디스크에 기록되게 한다.
@@ -469,6 +693,8 @@ impl ChromeSession {
         self.cdp = None;
         self.port = None;
         self.hwnd = None;
+        self.persona_target_id = None;
+        self.persona_session_id = None;
     }
 }
 

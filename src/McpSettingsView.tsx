@@ -45,6 +45,7 @@ export interface McpStatus {
   cua_enabled: boolean;
   cua_available: boolean;
   cua_tools_count: number;
+  base_tools_count?: number;
   tools_count: number;
   cloudflared_available: boolean;
   last_error: string | null;
@@ -435,7 +436,9 @@ export default function McpSettingsView({
             {externalOwner
               ? "같은 포트에 이미 외부 MCP 서버(예: korea.srt.py)가 실행 중입니다. 포트를 변경하거나 외부 서버를 종료한 뒤 켜세요."
               : running
-                ? `웹쫀쿠mcp가 활성화되었습니다 (${status?.tools_count ?? 13}개 도구: 기본 13개${
+                ? `웹쫀쿠mcp가 활성화되었습니다 (${status?.tools_count ?? 25}개 도구: 기본 ${
+                    status?.base_tools_count ?? Math.max(0, (status?.tools_count ?? 25) - (status?.cua_tools_count ?? 0))
+                  }개${
                     status?.cua_enabled ? ` + CUA GUI ${status.cua_tools_count}개` : ""
                   }). 아래 /mcp URL을 Google Tasks 맞춤 연결된 앱에 등록하세요.`
                 : "부가 기능으로 기본 꺼져 있습니다. 상단 타이틀바의 [MCP] 버튼이나 위 스위치로 언제든 켜고 끌 수 있습니다."}
@@ -579,7 +582,7 @@ export default function McpSettingsView({
                     style={{ flex: 1 }}
                     value={cfg.workspace}
                     onChange={(e) => setCfg({ ...cfg, workspace: e.target.value })}
-                    placeholder="예: C:\workspace"
+                    placeholder="예: C:\srt"
                   />
                   <button className="btn" onClick={() => void pickWorkspace()}>
                     <IconFolderOpen size={13} /> 찾아보기

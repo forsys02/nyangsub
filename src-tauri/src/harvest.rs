@@ -56,7 +56,7 @@ pub async fn harvest_impl(
         .get_setting("gdrive_remote")
         .ok()
         .flatten()
-        .unwrap_or_else(|| "gdrive:".to_string());
+        .unwrap_or_else(|| "gd_forsys02:".to_string());
     let expected_email = db.get_setting("gdrive_account_email").ok().flatten();
 
     let jobs = db.jobs_by_state("sent").unwrap_or_default();

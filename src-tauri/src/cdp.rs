@@ -184,6 +184,114 @@ impl Cdp {
         }
     }
 
+    /// 세션(플랫 모드의 서브 타겟)에서 JS 식을 실행하고 값을 돌려받는다.
+    pub async fn eval_in(&mut self, expression: &str, session_id: &str) -> anyhow::Result<Value> {
+        let r = self
+            .cmd_in(
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
+                session_id,
+            )
+            .await?;
+        if let Some(exc) = r.get("exceptionDetails") {
+            anyhow::bail!("JS 예외: {exc}");
+        }
+        Ok(r.get("result")
+            .and_then(|x| x.get("value"))
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+
+    /// 세션(서브 타겟)에서 JS 식을 실행하고 objectId 를 돌려받는다.
+    pub async fn eval_object_in(
+        &mut self,
+        expression: &str,
+        session_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let r = self
+            .cmd_in(
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": false }),
+                session_id,
+            )
+            .await?;
+        Ok(r.get("result")
+            .and_then(|x| x.get("objectId"))
+            .and_then(|x| x.as_str())
+            .map(str::to_string))
+    }
+
+    pub async fn press_enter_in(&mut self, session_id: &str) -> anyhow::Result<()> {
+        self.press_key_in("Enter", "Enter", 13, session_id).await
+    }
+
+    pub async fn press_escape_in(&mut self, session_id: &str) -> anyhow::Result<()> {
+        self.press_key_in("Escape", "Escape", 27, session_id).await
+    }
+
+    async fn press_key_in(
+        &mut self,
+        key: &str,
+        code: &str,
+        vk: i64,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
+        for kind in ["keyDown", "keyUp"] {
+            self.cmd_in(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": kind,
+                    "key": key,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk,
+                    "nativeVirtualKeyCode": vk
+                }),
+                session_id,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn insert_text_in(&mut self, text: &str, session_id: &str) -> anyhow::Result<()> {
+        self.cmd_in("Input.insertText", json!({ "text": text }), session_id)
+            .await?;
+        Ok(())
+    }
+
+    /// 세션(서브 타겟)에서 한 글자씩 입력한다 (@멘션·슬래시 자동완성 트리거용).
+    pub async fn type_text_in(&mut self, text: &str, session_id: &str) -> anyhow::Result<()> {
+        for ch in text.chars() {
+            let (key, code, vk): (String, String, i64) = match ch {
+                '@' => ("@".into(), "Digit2".into(), 50),
+                '/' => ("/".into(), "Slash".into(), 191),
+                ' ' => (" ".into(), "Space".into(), 32),
+                c if c.is_ascii_alphabetic() => (
+                    c.to_string(),
+                    format!("Key{}", c.to_ascii_uppercase()),
+                    c.to_ascii_uppercase() as i64,
+                ),
+                c if c.is_ascii_digit() => (c.to_string(), format!("Digit{c}"), c as i64),
+                c => (c.to_string(), String::new(), c as i64),
+            };
+            for kind in ["keyDown", "char", "keyUp"] {
+                let mut params = json!({
+                    "type": kind,
+                    "key": key,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk,
+                    "nativeVirtualKeyCode": vk
+                });
+                if kind == "char" {
+                    params["text"] = json!(key);
+                }
+                self.cmd_in("Input.dispatchKeyEvent", params, session_id)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// 응답을 기다리지 않고 명령만 보낸다 (Browser.close 처럼 응답 없이 종료되는 명령용).
     pub async fn notify(&mut self, method: &str, params: Value) -> anyhow::Result<()> {
         self.next_id += 1;

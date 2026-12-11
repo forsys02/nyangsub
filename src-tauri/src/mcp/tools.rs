@@ -1,7 +1,9 @@
-//! Rust 네이티브 MCP PC 관리 도구 13종 (korea.srt.py / scripts/mcp_server.py 1:1 포팅).
+//! Rust 네이티브 MCP PC 관리 · 페르소나 · 생활 서비스 통합 도구 25종.
 //! - 파일: view_file, write_to_file, replace_file_content, list_dir, find_by_name, grep_search
 //! - 쉘/Git: run_command, git_status, git_diff, git_commit, git_push
-//! - 정보: get_workspace_info, get_nyangsub_status (get_srt_app_status 별칭 호환)
+//! - 정보/앱: get_workspace_info, get_srt_app_status (get_nyangsub_status 별칭), nyangsub_control
+//! - PC 생활 서비스: pc_capture_screen, pc_get_active_context, pc_system_info, pc_media_control, pc_open, pc_clipboard, pc_notify
+//! - 페르소나: persona_get_context, persona_send_reply, persona_memory_save, persona_memory_list
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,11 +12,13 @@ use chrono::Local;
 use encoding_rs::{EUC_KR, UTF_16BE, UTF_16LE};
 use regex::RegexBuilder;
 use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter};
 
 use crate::config::Paths;
+use crate::db::Db;
 
 pub const SERVER_NAME: &str = "mcpsrt";
-pub const SERVER_VERSION: &str = "2.0.0-nyangsub";
+pub const SERVER_VERSION: &str = "2.1.0-nyangsub";
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// 기본 도구 정의 목록 (MCP tools/list 응답용).
@@ -170,6 +174,182 @@ pub fn tools_registry() -> Vec<Value> {
                 "properties": {}
             }
         }),
+        json!({
+            "name": "persona_get_context",
+            "description": "냥자막 페르소나 채팅방의 세션 정보, 페르소나 설정, 최근 대화 내역 및 첨부 이미지 경로를 SQLite에서 직접 조회합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "조회할 세션 ID (생략 시 가장 최근 대화 세션)"},
+                    "limit": {"type": "integer", "description": "가져올 최근 메시지 수 (기본: 20)"}
+                }
+            }
+        }),
+        json!({
+            "name": "persona_send_reply",
+            "description": "냥자막 페르소나 채팅방 SQLite에 AI의 답장을 직접 기록합니다. 브라우저 DOM 파싱 없이 채팅방에 즉시 반영됩니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "답장을 기록할 세션 ID"},
+                    "content": {"type": "string", "description": "페르소나 답장 본문"},
+                    "image_path": {"type": "string", "description": "로컬 이미지 파일 경로 (선택)"},
+                    "image_tag": {"type": "string", "description": "이미지 식별 태그 (선택)"}
+                },
+                "required": ["session_id", "content"]
+            }
+        }),
+        json!({
+            "name": "persona_memory_save",
+            "description": "사용자의 취향, 약속, 진행 중인 프로젝트, 호칭 등 오래 기억해야 할 핵심 사실을 로컬 SQLite 장기 기억에 저장합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "기억할 사실 한 문장 (간결하게)"},
+                    "scope": {"type": "string", "description": "기억 범위: 'global'(모든 페르소나 공용, 기본) 또는 특정 session_id"},
+                    "category": {"type": "string", "description": "분류: fact | preference | schedule | project | emotion"},
+                    "importance": {"type": "integer", "description": "중요도 1~5 (기본 3)"}
+                },
+                "required": ["content"]
+            }
+        }),
+        json!({
+            "name": "persona_memory_list",
+            "description": "저장된 페르소나 장기 기억 목록을 조회하거나, delete_id 로 특정 기억을 삭제합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": {"type": "string", "description": "특정 session_id (생략 시 전체 조회)"},
+                    "limit": {"type": "integer", "description": "최대 조회 수 (기본 30)"},
+                    "delete_id": {"type": "integer", "description": "삭제할 기억 ID (선택)"}
+                }
+            }
+        }),
+        json!({
+            "name": "pc_get_active_context",
+            "description": "현재 PC에서 사용자가 무엇을 하고 있는지 한 번에 조회합니다 (활성 창 제목/프로세스, 열린 창 목록, 팟플레이어 현재 재생 파일, 클립보드 미리보기, 현재 시각).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_clipboard": {"type": "boolean", "description": "클립보드 텍스트 포함 여부 (기본: true)"}
+                }
+            }
+        }),
+        json!({
+            "name": "pc_capture_screen",
+            "description": "현재 PC 전체 화면 또는 활성 창을 빠르게 PNG 이미지로 캡처해 로컬에 저장합니다 (CUA OFF 상태에서도 동작).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "active_window": {"type": "boolean", "description": "true 면 현재 활성 창만 캡처, false 면 주 모니터 전체 캡처 (기본: false)"}
+                }
+            }
+        }),
+        json!({
+            "name": "pc_system_info",
+            "description": "PC의 CPU 사용률, 메모리(RAM) 사용량, 드라이브별 남은 디스크 용량, 가동 시간 등 시스템 상태를 조회합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "pc_media_control",
+            "description": "PC 시스템 볼륨 및 미디어 재생을 제어합니다 (volume_up, volume_down, mute_toggle, play_pause, next, prev, stop).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["volume_up", "volume_down", "mute_toggle", "play_pause", "next", "prev", "stop"],
+                        "description": "수행할 미디어/볼륨 제어 동작"
+                    },
+                    "steps": {"type": "integer", "description": "볼륨 조절 반복 횟수 (1~20, 기본 2)"}
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "pc_open",
+            "description": "PC에서 웹 URL, 앱(notepad/calc/explorer/mspaint/taskmgr 등), 또는 로컬 파일/폴더를 엽니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "열 대상 (https://... URL, 앱 이름, 또는 로컬 파일/폴더 경로)"},
+                    "reveal_in_explorer": {"type": "boolean", "description": "로컬 파일일 때 탐색기에서 선택 표시로 열기 (기본: false)"}
+                },
+                "required": ["target"]
+            }
+        }),
+        json!({
+            "name": "pc_clipboard",
+            "description": "Windows 클립보드 텍스트를 읽거나 새 텍스트를 클립보드에 복사합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["read", "write"], "description": "read 또는 write"},
+                    "text": {"type": "string", "description": "write 일 때 클립보드에 넣을 텍스트"}
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "pc_notify",
+            "description": "PC에 즉시 알림 또는 N초 뒤 리마인더(타이머 알림)를 예약합니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "알림 제목 (기본: 페르소나 알림)"},
+                    "message": {"type": "string", "description": "알림 내용"},
+                    "delay_seconds": {"type": "integer", "description": "예약 대기 초 (0=즉시, 최대 86400초)"}
+                },
+                "required": ["message"]
+            }
+        }),
+        json!({
+            "name": "nyangsub_control",
+            "description": "냥자막(NyangSub) 자막 스튜디오의 작업 큐를 조회·추가·시작합니다 (list_jobs, add_file, add_youtube, add_potplayer, start_job, usage).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list_jobs", "add_file", "add_youtube", "add_potplayer", "start_job", "usage"],
+                        "description": "실행할 냥자막 제어 동작"
+                    },
+                    "path": {"type": "string", "description": "add_file 일 때 파일/폴더 경로"},
+                    "url": {"type": "string", "description": "add_youtube 일 때 유튜브 링크 또는 영상 ID"},
+                    "job_id": {"type": "integer", "description": "start_job 일 때 작업 ID"}
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "pc_make_pptx",
+            "description": "파워포인트(PPTX) 발표자료를 python-pptx 로 직접 생성해 저장하고 바로 열어줍니다. GUI 클릭 없이 제목·글머리·하트 도형까지 안정적으로 만들 수 있습니다.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "표지 제목 (선택)"},
+                    "file_path": {"type": "string", "description": "저장할 .pptx 경로 (생략 시 바탕화면에 시각 이름으로 저장)"},
+                    "open_after": {"type": "boolean", "description": "생성 후 파워포인트로 바로 열기 (기본: true)"},
+                    "slides": {
+                        "type": "array",
+                        "description": "슬라이드 목록 (1개 이상)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string", "description": "슬라이드 제목"},
+                                "bullets": {"type": "array", "items": {"type": "string"}, "description": "글머리 항목들"},
+                                "note": {"type": "string", "description": "맨 아래 보조 설명 (선택)"},
+                                "heart": {"type": "boolean", "description": "하트 도형을 함께 그리기"}
+                            }
+                        }
+                    }
+                },
+                "required": ["slides"]
+            }
+        }),
     ]
 }
 
@@ -190,6 +370,19 @@ pub fn is_base_tool(name: &str) -> bool {
             | "get_workspace_info"
             | "get_srt_app_status"
             | "get_nyangsub_status"
+            | "persona_get_context"
+            | "persona_send_reply"
+            | "persona_memory_save"
+            | "persona_memory_list"
+            | "pc_get_active_context"
+            | "pc_capture_screen"
+            | "pc_system_info"
+            | "pc_media_control"
+            | "pc_open"
+            | "pc_clipboard"
+            | "pc_notify"
+            | "nyangsub_control"
+            | "pc_make_pptx"
     )
 }
 
@@ -336,6 +529,8 @@ pub async fn execute_tool(
     args: &Value,
     workspace: &Path,
     paths: &Paths,
+    db: Option<&Db>,
+    app: Option<&AppHandle>,
 ) -> Value {
     match tool_name {
         "view_file" => {
@@ -397,16 +592,59 @@ pub async fn execute_tool(
                 "platform": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
                 "time": Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                "base_tools_count": tools_registry().len(),
             });
             ok_text(serde_json::to_string_pretty(&info).unwrap_or_default())
         }
         "get_srt_app_status" | "get_nyangsub_status" => {
             let ws = workspace.to_path_buf();
             let p = paths.clone();
-            tokio::task::spawn_blocking(move || tool_app_status(&ws, &p))
+            let d = db.cloned();
+            tokio::task::spawn_blocking(move || tool_app_status(&ws, &p, d.as_ref()))
                 .await
                 .unwrap_or_else(|e| err_text(format!("실행 오류: {e}")))
         }
+        "persona_get_context" => {
+            let a = args.clone();
+            let p = paths.clone();
+            let d = db.cloned();
+            tokio::task::spawn_blocking(move || tool_persona_get_context(&a, &p, d.as_ref()))
+                .await
+                .unwrap_or_else(|e| err_text(format!("실행 오류: {e}")))
+        }
+        "persona_send_reply" => {
+            let a = args.clone();
+            let p = paths.clone();
+            let d = db.cloned();
+            tokio::task::spawn_blocking(move || tool_persona_send_reply(&a, &p, d.as_ref()))
+                .await
+                .unwrap_or_else(|e| err_text(format!("실행 오류: {e}")))
+        }
+        "persona_memory_save" => {
+            let a = args.clone();
+            let p = paths.clone();
+            let d = db.cloned();
+            tokio::task::spawn_blocking(move || tool_persona_memory_save(&a, &p, d.as_ref()))
+                .await
+                .unwrap_or_else(|e| err_text(format!("실행 오류: {e}")))
+        }
+        "persona_memory_list" => {
+            let a = args.clone();
+            let p = paths.clone();
+            let d = db.cloned();
+            tokio::task::spawn_blocking(move || tool_persona_memory_list(&a, &p, d.as_ref()))
+                .await
+                .unwrap_or_else(|e| err_text(format!("실행 오류: {e}")))
+        }
+        "pc_get_active_context" => tool_pc_get_active_context(args).await,
+        "pc_capture_screen" => tool_pc_capture_screen(args, paths).await,
+        "pc_system_info" => tool_pc_system_info().await,
+        "pc_media_control" => tool_pc_media_control(args).await,
+        "pc_open" => tool_pc_open(args, workspace).await,
+        "pc_clipboard" => tool_pc_clipboard(args).await,
+        "pc_notify" => tool_pc_notify(args, app.cloned()).await,
+        "nyangsub_control" => tool_nyangsub_control(args, paths, db, app).await,
+        "pc_make_pptx" => tool_pc_make_pptx(args, workspace, paths).await,
         _ => err_text(format!("알 수 없는 도구 이름입니다: {tool_name}")),
     }
 }
@@ -909,7 +1147,14 @@ async fn tool_git_push(args: &Value, workspace: &Path) -> Value {
     run_git(&gargs, workspace).await
 }
 
-fn tool_app_status(workspace: &Path, paths: &Paths) -> Value {
+fn resolve_db(paths: &Paths, shared: Option<&Db>) -> Result<Db, String> {
+    if let Some(d) = shared {
+        return Ok(d.clone());
+    }
+    Db::open(&paths.db_file()).map_err(|e| format!("DB 열기 실패: {e}"))
+}
+
+fn tool_app_status(workspace: &Path, paths: &Paths, shared_db: Option<&Db>) -> Value {
     let mut status = json!({
         "time": Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         "host_app": "nyangsub",
@@ -917,7 +1162,7 @@ fn tool_app_status(workspace: &Path, paths: &Paths) -> Value {
         "data_dir": paths.data_dir.to_string_lossy(),
         "db_exists": paths.db_file().is_file(),
     });
-    if let Ok(db) = crate::db::Db::open(&paths.db_file()) {
+    if let Ok(db) = resolve_db(paths, shared_db) {
         if let Ok(jobs) = db.all_jobs_lite() {
             let total = jobs.len();
             let harvested = jobs.iter().filter(|j| j.state == "harvested").count();
@@ -926,6 +1171,7 @@ fn tool_app_status(workspace: &Path, paths: &Paths) -> Value {
             status["jobs_harvested"] = json!(harvested);
             status["jobs_sent"] = json!(sent);
         }
+        status["usage"] = json!(crate::usage::cached(&db));
     }
     if let Ok(conn) = rusqlite::Connection::open(&paths.db_file()) {
         if let Ok(mut stmt) =
@@ -943,4 +1189,924 @@ fn tool_app_status(workspace: &Path, paths: &Paths) -> Value {
         }
     }
     ok_text(serde_json::to_string_pretty(&status).unwrap_or_default())
+}
+
+fn tool_persona_get_context(args: &Value, paths: &Paths, shared_db: Option<&Db>) -> Value {
+    let db = match resolve_db(paths, shared_db) {
+        Ok(d) => d,
+        Err(e) => return err_text(e),
+    };
+    let sid_opt = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(20) as usize;
+
+    let session = match sid_opt {
+        Some(sid) => db.persona_get_session(sid).ok(),
+        None => db
+            .persona_list_sessions()
+            .ok()
+            .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) }),
+    };
+    let Some(sess) = session else {
+        return ok_text(json!({ "session": Value::Null, "messages": [], "memories": [] }).to_string());
+    };
+    let mut msgs = db.persona_list_messages(&sess.id).unwrap_or_default();
+    if msgs.len() > limit {
+        msgs = msgs.split_off(msgs.len() - limit);
+    }
+    let memories = db.persona_list_memories(Some(&sess.id), 30).unwrap_or_default();
+    let img_dir = paths.data_dir.join("persona_images").join(&sess.id);
+    ok_text(
+        serde_json::to_string_pretty(&json!({
+            "session": sess,
+            "messages": msgs,
+            "memories": memories,
+            "image_dir": img_dir.to_string_lossy(),
+        }))
+        .unwrap_or_default(),
+    )
+}
+
+fn tool_persona_send_reply(args: &Value, paths: &Paths, shared_db: Option<&Db>) -> Value {
+    let sid = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let content = args
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if sid.is_empty() || content.is_empty() {
+        return err_text("session_id와 content가 필요합니다.".into());
+    }
+    let img_path = args.get("image_path").and_then(|v| v.as_str());
+    let img_tag = args.get("image_tag").and_then(|v| v.as_str());
+    let db = match resolve_db(paths, shared_db) {
+        Ok(d) => d,
+        Err(e) => return err_text(e),
+    };
+    match db.persona_insert_message(sid, "assistant", content, img_path, img_tag) {
+        Ok(msg) => {
+            let _ = db.persona_touch_session(sid, None);
+            ok_text(
+                json!({
+                    "ok": true,
+                    "session_id": sid,
+                    "message_id": msg.id
+                })
+                .to_string(),
+            )
+        }
+        Err(e) => err_text(format!("답장 저장 실패: {e}")),
+    }
+}
+
+fn tool_persona_memory_save(args: &Value, paths: &Paths, shared_db: Option<&Db>) -> Value {
+    let content = args
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if content.is_empty() {
+        return err_text("저장할 기억 content 가 비어 있습니다.".into());
+    }
+    let scope = args
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .unwrap_or("global");
+    let category = args
+        .get("category")
+        .and_then(|v| v.as_str())
+        .unwrap_or("fact");
+    let importance = args
+        .get("importance")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3);
+    let db = match resolve_db(paths, shared_db) {
+        Ok(d) => d,
+        Err(e) => return err_text(e),
+    };
+    match db.persona_add_memory(scope, category, content, importance) {
+        Ok(mem) => ok_text(
+            serde_json::to_string_pretty(&json!({ "ok": true, "memory": mem })).unwrap_or_default(),
+        ),
+        Err(e) => err_text(format!("장기 기억 저장 실패: {e}")),
+    }
+}
+
+fn tool_persona_memory_list(args: &Value, paths: &Paths, shared_db: Option<&Db>) -> Value {
+    let db = match resolve_db(paths, shared_db) {
+        Ok(d) => d,
+        Err(e) => return err_text(e),
+    };
+    if let Some(del_id) = args.get("delete_id").and_then(|v| v.as_i64()) {
+        return match db.persona_delete_memory(del_id) {
+            Ok(deleted) => ok_text(json!({ "ok": true, "deleted": deleted, "id": del_id }).to_string()),
+            Err(e) => err_text(format!("기억 삭제 실패: {e}")),
+        };
+    }
+    let scope = args
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
+    match db.persona_list_memories(scope, limit) {
+        Ok(list) => ok_text(
+            serde_json::to_string_pretty(&json!({ "count": list.len(), "memories": list }))
+                .unwrap_or_default(),
+        ),
+        Err(e) => err_text(format!("기억 조회 실패: {e}")),
+    }
+}
+
+/// Windows 화면(또는 활성 창)을 경량 PNG 로 캡처한다 (CUA 없이도 ~150ms 내 완료).
+pub async fn capture_screen_to_png(
+    out_path: &Path,
+    active_window_only: bool,
+) -> anyhow::Result<(u32, u32)> {
+    #[cfg(not(windows))]
+    {
+        let _ = (out_path, active_window_only);
+        anyhow::bail!("화면 캡처는 Windows 환경에서만 지원됩니다.");
+    }
+    #[cfg(windows)]
+    {
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$activeOnly = ($env:NS_ACTIVE_ONLY -eq '1')
+$rect = $null
+if ($activeOnly) {
+    Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class NsWinRect {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+}
+"@
+    $hwnd = [NsWinRect]::GetForegroundWindow()
+    $r = New-Object NsWinRect+RECT
+    if ($hwnd -ne [IntPtr]::Zero -and [NsWinRect]::GetWindowRect($hwnd, [ref]$r)) {
+        $w = $r.Right - $r.Left
+        $h = $r.Bottom - $r.Top
+        if ($w -gt 80 -and $h -gt 80) {
+            $rect = New-Object System.Drawing.Rectangle($r.Left, $r.Top, $w, $h)
+        }
+    }
+}
+if ($null -eq $rect) {
+    $rect = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+}
+$bmp = New-Object System.Drawing.Bitmap($rect.Width, $rect.Height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($rect.Location, [System.Drawing.Point]::Empty, $rect.Size)
+$g.Dispose()
+# 가독성 유지 + 전송 고속화를 위해 긴 변 최대 1600px 로 축소
+$maxEdge = 1600
+if ($bmp.Width -gt $maxEdge -or $bmp.Height -gt $maxEdge) {
+    $scale = [Math]::Min($maxEdge / [double]$bmp.Width, $maxEdge / [double]$bmp.Height)
+    $nw = [int][Math]::Round($bmp.Width * $scale)
+    $nh = [int][Math]::Round($bmp.Height * $scale)
+    $resized = New-Object System.Drawing.Bitmap($nw, $nh)
+    $rg = [System.Drawing.Graphics]::FromImage($resized)
+    $rg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $rg.DrawImage($bmp, 0, 0, $nw, $nh)
+    $rg.Dispose()
+    $bmp.Dispose()
+    $bmp = $resized
+}
+$bmp.Save($env:NS_CAP_OUT, [System.Drawing.Imaging.ImageFormat]::Png)
+Write-Output "$($bmp.Width)x$($bmp.Height)"
+$bmp.Dispose()
+"#;
+        let mut cmd = tokio::process::Command::new("powershell.exe");
+        crate::winproc::hide_console_tokio(&mut cmd);
+        cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .env("NS_CAP_OUT", out_path.to_string_lossy().to_string())
+            .env("NS_ACTIVE_ONLY", if active_window_only { "1" } else { "0" })
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
+            .await
+            .map_err(|_| anyhow::anyhow!("화면 캡처 시간 초과 (12초)"))??;
+        if !out.status.success() {
+            anyhow::bail!("화면 캡처 실패: {}", decode_console_bytes(&out.stderr).trim());
+        }
+        let dim = decode_console_bytes(&out.stdout).trim().to_string();
+        let (w, h) = dim
+            .split_once('x')
+            .and_then(|(a, b)| Some((a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?)))
+            .unwrap_or((0, 0));
+        if !out_path.is_file() {
+            anyhow::bail!("캡처 이미지 파일이 생성되지 않았습니다.");
+        }
+        Ok((w, h))
+    }
+}
+
+async fn tool_pc_capture_screen(args: &Value, paths: &Paths) -> Value {
+    let active_only = args
+        .get("active_window")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let dir = paths.cache_dir.join("persona_screens");
+    let out_path = dir.join(format!("screen_{}.png", chrono::Utc::now().timestamp_millis()));
+    match capture_screen_to_png(&out_path, active_only).await {
+        Ok((w, h)) => ok_text(
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "path": out_path.to_string_lossy(),
+                "width": w,
+                "height": h,
+                "active_window_only": active_only,
+            }))
+            .unwrap_or_default(),
+        ),
+        Err(e) => err_text(e.to_string()),
+    }
+}
+
+/// 페르소나 프롬프트에 가볍게 주입할 1~2줄 PC 현재 활동 요약 (~100ms).
+pub async fn collect_active_pc_context_brief() -> String {
+    let now_str = Local::now().format("%Y-%m-%d (%a) %H:%M").to_string();
+    let pot = tokio::task::spawn_blocking(crate::potplayer::potplayer_current)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|p| {
+            Path::new(&p)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or(p)
+        });
+    #[cfg(windows)]
+    let fg: Option<String> = {
+        let ps = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8
+Add-Type @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public class NsFgWin {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int n);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+}
+"@
+$h=[NsFgWin]::GetForegroundWindow()
+$sb=New-Object System.Text.StringBuilder 256
+[void][NsFgWin]::GetWindowText($h, $sb, 256)
+$pidOut=0; [void][NsFgWin]::GetWindowThreadProcessId($h, [ref]$pidOut)
+$pname=(Get-Process -Id $pidOut -ErrorAction SilentlyContinue).ProcessName
+Write-Output "$pname|$($sb.ToString())"
+"#;
+        let mut cmd = tokio::process::Command::new("powershell.exe");
+        crate::winproc::hide_console_tokio(&mut cmd);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        tokio::time::timeout(Duration::from_millis(900), cmd.output())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|o| decode_console_bytes(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty() && s != "|")
+    };
+    #[cfg(not(windows))]
+    let fg: Option<String> = None;
+
+    let mut parts = vec![format!("시각: {now_str}")];
+    if let Some(f) = fg {
+        if !f.to_lowercase().starts_with("nyangsub|") {
+            let short: String = f.chars().take(90).collect();
+            parts.push(format!("활성 창: {short}"));
+        }
+    }
+    if let Some(p) = pot {
+        let short: String = p.chars().take(80).collect();
+        parts.push(format!("팟플레이어 재생 중: {short}"));
+    }
+    parts.join(" / ")
+}
+
+async fn tool_pc_get_active_context(args: &Value) -> Value {
+    let include_clip = args
+        .get("include_clipboard")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let pot = tokio::task::spawn_blocking(crate::potplayer::potplayer_current)
+        .await
+        .ok()
+        .and_then(Result::ok);
+
+    let ps = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8
+Add-Type @"
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public class NsCtxWin {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int n);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+}
+"@
+$h=[NsCtxWin]::GetForegroundWindow()
+$sb=New-Object System.Text.StringBuilder 256
+[void][NsCtxWin]::GetWindowText($h, $sb, 256)
+$pidOut=0; [void][NsCtxWin]::GetWindowThreadProcessId($h, [ref]$pidOut)
+$fgProc=(Get-Process -Id $pidOut -ErrorAction SilentlyContinue).ProcessName
+$wins = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle } | Select-Object -First 12 ProcessName, Id, MainWindowTitle
+$clip = ''
+if ($env:NS_INC_CLIP -eq '1') {
+    try { $clip = (Get-Clipboard -Raw -ErrorAction SilentlyContinue) } catch {}
+    if ($null -eq $clip) { $clip = '' }
+    if ($clip.Length -gt 600) { $clip = $clip.Substring(0, 600) + '...' }
+}
+@{
+    foreground_process = $fgProc
+    foreground_title = $sb.ToString()
+    windows = @($wins | ForEach-Object { @{ app = $_.ProcessName; pid = $_.Id; title = $_.MainWindowTitle } })
+    clipboard = $clip
+} | ConvertTo-Json -Depth 4 -Compress
+"#;
+    let mut cmd = tokio::process::Command::new("powershell.exe");
+    crate::winproc::hide_console_tokio(&mut cmd);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .env("NS_INC_CLIP", if include_clip { "1" } else { "0" })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut result = json!({
+        "time": Local::now().format("%Y-%m-%d (%a) %H:%M:%S").to_string(),
+        "potplayer_playing": pot,
+    });
+    if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
+        let raw = decode_console_bytes(&out.stdout);
+        if let Ok(parsed) = serde_json::from_str::<Value>(raw.trim()) {
+            if let (Some(dst), Some(src)) = (result.as_object_mut(), parsed.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    ok_text(serde_json::to_string_pretty(&result).unwrap_or_default())
+}
+
+async fn tool_pc_system_info() -> Value {
+    let ps = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$os = Get-CimInstance Win32_OperatingSystem
+$cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+$totalMemGB = [Math]::Round($os.TotalVisibleMemorySize / 1MB, 2)
+$freeMemGB = [Math]::Round($os.FreePhysicalMemory / 1MB, 2)
+$usedMemGB = [Math]::Round($totalMemGB - $freeMemGB, 2)
+$uptimeH = [Math]::Round(((Get-Date) - $os.LastBootUpTime).TotalHours, 1)
+$disks = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
+    @{
+        drive = $_.DeviceID
+        free_gb = [Math]::Round($_.FreeSpace / 1GB, 1)
+        total_gb = [Math]::Round($_.Size / 1GB, 1)
+    }
+}
+@{
+    time = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+    computer = $env:COMPUTERNAME
+    user = $env:USERNAME
+    cpu_pct = $cpu
+    ram_used_gb = $usedMemGB
+    ram_total_gb = $totalMemGB
+    uptime_hours = $uptimeH
+    disks = @($disks)
+} | ConvertTo-Json -Depth 4
+"#;
+    let mut cmd = tokio::process::Command::new("powershell.exe");
+    crate::winproc::hide_console_tokio(&mut cmd);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => ok_text(decode_console_bytes(&out.stdout).trim().to_string()),
+        Ok(Ok(out)) => err_text(format!("시스템 정보 조회 실패: {}", decode_console_bytes(&out.stderr).trim())),
+        Ok(Err(e)) => err_text(format!("실행 실패: {e}")),
+        Err(_) => err_text("시스템 정보 조회 시간 초과".into()),
+    }
+}
+
+async fn tool_pc_media_control(args: &Value) -> Value {
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let vk: u8 = match action {
+        "volume_up" => 0xAF,
+        "volume_down" => 0xAE,
+        "mute_toggle" => 0xAD,
+        "play_pause" => 0xB3,
+        "next" => 0xB0,
+        "prev" => 0xB1,
+        "stop" => 0xB2,
+        _ => return err_text(format!("지원하지 않는 미디어 동작입니다: {action}")),
+    };
+    let steps = if matches!(action, "volume_up" | "volume_down") {
+        args.get("steps").and_then(|v| v.as_u64()).unwrap_or(2).clamp(1, 20)
+    } else {
+        1
+    };
+    let ps = format!(
+        r#"Add-Type @"
+using System.Runtime.InteropServices;
+public class NsMediaKey {{
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, System.UIntPtr dwExtraInfo);
+}}
+"@
+for ($i=0; $i -lt {steps}; $i++) {{
+    [NsMediaKey]::keybd_event({vk}, 0, 0, [System.UIntPtr]::Zero)
+    [NsMediaKey]::keybd_event({vk}, 0, 2, [System.UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 35
+}}"#
+    );
+    let mut cmd = tokio::process::Command::new("powershell.exe");
+    crate::winproc::hide_console_tokio(&mut cmd);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => ok_text(
+            json!({ "ok": true, "action": action, "steps": steps }).to_string(),
+        ),
+        Ok(Ok(out)) => err_text(format!("미디어 제어 실패: {}", decode_console_bytes(&out.stderr).trim())),
+        Ok(Err(e)) => err_text(format!("실행 실패: {e}")),
+        Err(_) => err_text("미디어 제어 시간 초과".into()),
+    }
+}
+
+async fn tool_pc_open(args: &Value, workspace: &Path) -> Value {
+    let target = args
+        .get("target")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if target.is_empty() {
+        return err_text("열 대상(target)이 비어 있습니다.".into());
+    }
+    let reveal = args
+        .get("reveal_in_explorer")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if target.starts_with("http://") || target.starts_with("https://") {
+        let mut cmd = tokio::process::Command::new("cmd");
+        crate::winproc::hide_console_tokio(&mut cmd);
+        let res = cmd.args(["/C", "start", "", target]).spawn();
+        return match res {
+            Ok(_) => ok_text(format!("✅ 브라우저로 URL을 열었습니다: {target}")),
+            Err(e) => err_text(format!("URL 열기 실패: {e}")),
+        };
+    }
+
+    let known_apps = [
+        "notepad", "calc", "explorer", "mspaint", "taskmgr", "cmd", "powershell", "wt", "chrome",
+        "msedge", "code", "snippingtool",
+    ];
+    let lower = target.to_ascii_lowercase();
+    let app_key = lower.trim_end_matches(".exe");
+    if known_apps.contains(&app_key) {
+        let exe = if app_key == "calc" {
+            "calc.exe"
+        } else if app_key == "notepad" {
+            "notepad.exe"
+        } else {
+            target
+        };
+        let mut cmd = tokio::process::Command::new("cmd");
+        crate::winproc::hide_console_tokio(&mut cmd);
+        let res = cmd.args(["/C", "start", "", exe]).spawn();
+        return match res {
+            Ok(_) => ok_text(format!("✅ 앱을 실행했습니다: {target}")),
+            Err(e) => err_text(format!("앱 실행 실패: {e}")),
+        };
+    }
+
+    let path = resolve_path(Some(target), workspace);
+    if !path.exists() {
+        return err_text(format!("파일/폴더를 찾을 수 없습니다: {}", path.display()));
+    }
+    if reveal && path.is_file() {
+        let res = tokio::process::Command::new("explorer")
+            .arg("/select,")
+            .arg(&path)
+            .spawn();
+        return match res {
+            Ok(_) => ok_text(format!("✅ 탐색기에서 선택해 열었습니다: {}", path.display())),
+            Err(e) => err_text(format!("탐색기 열기 실패: {e}")),
+        };
+    }
+    let mut cmd = tokio::process::Command::new("cmd");
+    crate::winproc::hide_console_tokio(&mut cmd);
+    match cmd.args(["/C", "start", "", &path.to_string_lossy()]).spawn() {
+        Ok(_) => ok_text(format!("✅ 열었습니다: {}", path.display())),
+        Err(e) => err_text(format!("열기 실패: {e}")),
+    }
+}
+
+async fn tool_pc_clipboard(args: &Value) -> Value {
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
+    match action {
+        "read" => {
+            let mut cmd = tokio::process::Command::new("powershell.exe");
+            crate::winproc::hide_console_tokio(&mut cmd);
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw -ErrorAction SilentlyContinue",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+            match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+                Ok(Ok(out)) => ok_text(
+                    json!({ "ok": true, "text": decode_console_bytes(&out.stdout) }).to_string(),
+                ),
+                Ok(Err(e)) => err_text(format!("클립보드 읽기 실패: {e}")),
+                Err(_) => err_text("클립보드 읽기 시간 초과".into()),
+            }
+        }
+        "write" => {
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let mut cmd = tokio::process::Command::new("powershell.exe");
+            crate::winproc::hide_console_tokio(&mut cmd);
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Set-Clipboard -Value $env:NS_CLIP_VAL",
+            ])
+            .env("NS_CLIP_VAL", text)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+            match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+                Ok(Ok(out)) if out.status.success() => ok_text(
+                    json!({ "ok": true, "chars": text.chars().count() }).to_string(),
+                ),
+                Ok(Ok(out)) => err_text(format!("클립보드 쓰기 실패: {}", decode_console_bytes(&out.stderr).trim())),
+                Ok(Err(e)) => err_text(format!("클립보드 쓰기 실패: {e}")),
+                Err(_) => err_text("클립보드 쓰기 시간 초과".into()),
+            }
+        }
+        other => err_text(format!("알 수 없는 clipboard action: {other}")),
+    }
+}
+
+async fn fire_windows_balloon(title: String, message: String, app: Option<AppHandle>) {
+    if let Some(a) = app {
+        let _ = a.emit(
+            "persona-reminder",
+            json!({ "title": title, "message": message }),
+        );
+    }
+    #[cfg(windows)]
+    {
+        let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$ni = New-Object System.Windows.Forms.NotifyIcon
+$ni.Icon = [System.Drawing.SystemIcons]::Information
+$ni.BalloonTipTitle = $env:NS_N_TITLE
+$ni.BalloonTipText = $env:NS_N_MSG
+$ni.Visible = $true
+$ni.ShowBalloonTip(6000)
+Start-Sleep -Seconds 6
+$ni.Dispose()
+"#;
+        let mut cmd = tokio::process::Command::new("powershell.exe");
+        crate::winproc::hide_console_tokio(&mut cmd);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .env("NS_N_TITLE", title)
+            .env("NS_N_MSG", message)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await;
+    }
+}
+
+async fn tool_pc_notify(args: &Value, app: Option<AppHandle>) -> Value {
+    let title = args
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("페르소나 알림")
+        .to_string();
+    let message = args
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if message.is_empty() {
+        return err_text("알림 message 가 비어 있습니다.".into());
+    }
+    let delay = args
+        .get("delay_seconds")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(86400);
+    if delay == 0 {
+        tokio::spawn(fire_windows_balloon(title.clone(), message.clone(), app));
+        ok_text(json!({ "ok": true, "sent_immediately": true, "title": title, "message": message }).to_string())
+    } else {
+        let t = title.clone();
+        let m = message.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            fire_windows_balloon(t, m, app).await;
+        });
+        ok_text(json!({ "ok": true, "scheduled_in_seconds": delay, "title": title, "message": message }).to_string())
+    }
+}
+
+async fn tool_nyangsub_control(
+    args: &Value,
+    paths: &Paths,
+    shared_db: Option<&Db>,
+    app: Option<&AppHandle>,
+) -> Value {
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list_jobs");
+    let db = match resolve_db(paths, shared_db) {
+        Ok(d) => d,
+        Err(e) => return err_text(e),
+    };
+    match action {
+        "list_jobs" => match db.all_jobs_lite() {
+            Ok(jobs) => {
+                let tail: Vec<_> = jobs
+                    .iter()
+                    .rev()
+                    .take(25)
+                    .map(|j| json!({ "id": j.id, "state": j.state, "updated_at": j.updated_at, "has_chat": j.chat_url.is_some() }))
+                    .collect();
+                ok_text(
+                    serde_json::to_string_pretty(&json!({
+                        "total": jobs.len(),
+                        "recent": tail
+                    }))
+                    .unwrap_or_default(),
+                )
+            }
+            Err(e) => err_text(format!("작업 큐 조회 실패: {e}")),
+        },
+        "usage" => {
+            let info = crate::usage::cached(&db);
+            ok_text(serde_json::to_string_pretty(&info).unwrap_or_default())
+        }
+        "add_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            if p.is_empty() {
+                return err_text("add_file 에는 path 가 필요합니다.".into());
+            }
+            let summary = crate::ingest::ingest_impl(&db, vec![p.to_string()]).await;
+            if let Some(a) = app {
+                let _ = a.emit("queue-changed", ());
+            }
+            ok_text(serde_json::to_string_pretty(&summary).unwrap_or_default())
+        }
+        "add_potplayer" => {
+            let cur = tokio::task::spawn_blocking(crate::potplayer::potplayer_current)
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let Some(file_path) = cur else {
+                return err_text("팟플레이어에서 현재 재생 중인 파일을 찾지 못했습니다.".into());
+            };
+            let summary = crate::ingest::ingest_impl(&db, vec![file_path.clone()]).await;
+            if let Some(a) = app {
+                let _ = a.emit("queue-changed", ());
+            }
+            ok_text(
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "potplayer_file": file_path,
+                    "ingest": summary
+                }))
+                .unwrap_or_default(),
+            )
+        }
+        "add_youtube" => {
+            let url = args.get("url").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            let Some(vid) = crate::youtube::extract_video_id(url) else {
+                return err_text("유효한 유튜브 URL 또는 11자리 영상 ID 가 아닙니다.".into());
+            };
+            let canonical = format!("https://www.youtube.com/watch?v={vid}");
+            let vid_c = vid.clone();
+            let title = tokio::task::spawn_blocking(move || crate::youtube::fetch_oembed_title(&vid_c))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| format!("YouTube {vid}"));
+            let alias_stem = format!("yt_{vid}");
+            match db.insert_youtube_job(&canonical, &alias_stem, &title) {
+                Ok(added) => {
+                    if let Some(a) = app {
+                        let _ = a.emit("queue-changed", ());
+                    }
+                    ok_text(json!({ "ok": true, "added": added, "video_id": vid, "title": title }).to_string())
+                }
+                Err(e) => err_text(format!("유튜브 작업 추가 실패: {e}")),
+            }
+        }
+        "start_job" => {
+            let Some(job_id) = args.get("job_id").and_then(|v| v.as_i64()) else {
+                return err_text("start_job 에는 job_id 가 필요합니다.".into());
+            };
+            match db.mark_planned(job_id, 1) {
+                Ok(()) => {
+                    if let Some(a) = app {
+                        let _ = a.emit("queue-changed", ());
+                    }
+                    ok_text(json!({ "ok": true, "job_id": job_id, "state": "planned" }).to_string())
+                }
+                Err(e) => err_text(format!("작업 시작 전환 실패: {e}")),
+            }
+        }
+        other => err_text(format!("알 수 없는 nyangsub_control action: {other}")),
+    }
+}
+
+/// 파워포인트(PPTX) 를 python-pptx 로 직접 생성한다 (GUI 클릭 없이 안정적).
+/// PowerPoint 창은 UIA 접근성 트리가 비어 있어 CUA 클릭으로 슬라이드를 편집하기 어렵다 →
+/// 파일을 만들어 열어주는 방식이 실제로 동작하는 경로다.
+async fn tool_pc_make_pptx(args: &Value, workspace: &Path, paths: &Paths) -> Value {
+    let slides = match args.get("slides").and_then(|v| v.as_array()) {
+        Some(s) if !s.is_empty() => s.clone(),
+        _ => return err_text("slides 배열(1개 이상)이 필요합니다.".into()),
+    };
+    let title = args
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let open_after = args
+        .get("open_after")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let requested = args
+        .get("file_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| resolve_path(Some(p), workspace));
+    let mut out_path = requested.unwrap_or_else(|| {
+        let desk = dirs::desktop_dir().unwrap_or_else(|| workspace.to_path_buf());
+        desk.join(format!("nyang_{}.pptx", Local::now().format("%Y%m%d_%H%M%S")))
+    });
+    if !out_path
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("pptx"))
+        .unwrap_or(false)
+    {
+        out_path.set_extension("pptx");
+    }
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let script_path = paths.cache_dir.join("make_pptx.py");
+    if let Err(e) = std::fs::create_dir_all(&paths.cache_dir) {
+        return err_text(format!("캐시 폴더 생성 실패: {e}"));
+    }
+    const PPTX_SCRIPT: &str = r#"
+import json, os
+from pptx import Presentation
+from pptx.util import Inches, Pt
+from pptx.dml.color import RGBColor
+from pptx.enum.shapes import MSO_SHAPE
+
+spec = json.loads(os.environ["NS_PPTX_SPEC"])
+out = os.environ["NS_PPTX_OUT"]
+
+prs = Presentation()
+prs.slide_width = Inches(13.333)
+prs.slide_height = Inches(7.5)
+accent = RGBColor(0xE8, 0x62, 0x4A)
+
+def add_footer(slide, idx, total):
+    tb = slide.shapes.add_textbox(Inches(11.7), Inches(6.95), Inches(1.3), Inches(0.4))
+    p = tb.text_frame.paragraphs[0]
+    p.text = f"{idx} / {total}"
+    p.font.size = Pt(11)
+    p.font.color.rgb = RGBColor(0x99, 0x99, 0x99)
+
+title = (spec.get("title") or "").strip()
+slides = spec.get("slides") or []
+total = len(slides) + (1 if title else 0)
+num = 0
+
+if title:
+    s = prs.slides.add_slide(prs.slide_layouts[0])
+    s.shapes.title.text = title
+    if len(s.placeholders) > 1:
+        s.placeholders[1].text = ""
+    num += 1
+    add_footer(s, num, total)
+
+for item in slides:
+    st = (item.get("title") or "").strip()
+    bullets = [str(b).strip() for b in (item.get("bullets") or []) if str(b).strip()]
+    heart = bool(item.get("heart"))
+    note = (item.get("note") or "").strip()
+    s = prs.slides.add_slide(prs.slide_layouts[1])
+    s.shapes.title.text = st or " "
+    body = s.placeholders[1].text_frame
+    body.clear()
+    first = True
+    for b in bullets:
+        p = body.paragraphs[0] if first else body.add_paragraph()
+        first = False
+        p.text = b
+        p.level = 0
+        p.font.size = Pt(18)
+    if note:
+        p = body.add_paragraph()
+        p.text = note
+        p.font.size = Pt(13)
+        p.font.italic = True
+        p.font.color.rgb = RGBColor(0x77, 0x77, 0x77)
+    if heart:
+        sh = s.shapes.add_shape(MSO_SHAPE.HEART, Inches(10.7), Inches(4.9), Inches(2.0), Inches(1.8))
+        sh.fill.solid()
+        sh.fill.fore_color.rgb = accent
+        sh.line.fill.background()
+    num += 1
+    add_footer(s, num, total)
+
+prs.save(out)
+print("SAVED:", out)
+"#;
+    if let Err(e) = std::fs::write(&script_path, PPTX_SCRIPT) {
+        return err_text(format!("PPTX 스크립트 저장 실패: {e}"));
+    }
+
+    let spec = json!({ "title": title, "slides": slides });
+    let spec_str = match serde_json::to_string(&spec) {
+        Ok(s) => s,
+        Err(e) => return err_text(format!("슬라이드 사양 직렬화 실패: {e}")),
+    };
+
+    let mut cmd = tokio::process::Command::new("python");
+    crate::winproc::hide_console_tokio(&mut cmd);
+    cmd.arg(&script_path)
+        .env("NS_PPTX_SPEC", spec_str)
+        .env("NS_PPTX_OUT", out_path.to_string_lossy().to_string())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    match tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
+        Ok(Ok(o)) if o.status.success() => {
+            let stdout = decode_console_bytes(&o.stdout);
+            if open_after {
+                let mut open_cmd = tokio::process::Command::new("cmd");
+                crate::winproc::hide_console_tokio(&mut open_cmd);
+                let _ = open_cmd
+                    .args(["/C", "start", "", &out_path.to_string_lossy()])
+                    .spawn();
+            }
+            ok_text(
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "path": out_path.to_string_lossy(),
+                    "slides": slides.len() + if title.is_empty() { 0 } else { 1 },
+                    "opened": open_after,
+                    "stdout": stdout.trim(),
+                }))
+                .unwrap_or_default(),
+            )
+        }
+        Ok(Ok(o)) => err_text(format!(
+            "PPTX 생성 실패: {}",
+            decode_console_bytes(&o.stderr).trim()
+        )),
+        Ok(Err(e)) => err_text(format!("python 실행 실패: {e}")),
+        Err(_) => err_text("PPTX 생성 시간 초과 (60초)".into()),
+    }
 }

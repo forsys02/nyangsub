@@ -9,6 +9,7 @@ mod harvest;
 mod ingest;
 mod mcp;
 mod models;
+mod persona;
 mod potplayer;
 mod preview;
 mod quota;
@@ -28,16 +29,36 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WindowEvent};
 
+/// Bring the main window to the front, robustly.
+/// Reproduced: a window hidden without the app's own hide() call does NOT
+/// come back with Tauri unminimize()/show()/set_focus() alone, while a
+/// minimized window does. So after the Tauri calls, also restore the raw
+/// HWND directly (ShowWindow SW_RESTORE + SetForegroundWindow), which was
+/// verified to work on the exact hidden window.
+fn bring_main_to_front(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+    if let Some(hwnd) = winwindow::find_main_window() {
+        winwindow::bring_to_front(hwnd);
+    }
+}
+
+/// 트레이로 숨기지 않고 앱을 즉시 완전 종료한다.
+/// `app.exit(0)`은 `RunEvent::Exit`을 거쳐 MCP 서버 정리 및 DB 체크포인트 후 종료된다.
+#[tauri::command]
+fn app_force_quit(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 pub fn run() {
     tauri::Builder::default()
         // 두 번째 인스턴스는 새 창을 띄우지 않고 기존 창을 앞으로 가져온다.
         // (같은 SQLite DB·Chrome 프로필을 두 프로세스가 동시에 쓰는 사고 방지)
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+            bring_main_to_front(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -51,6 +72,7 @@ pub fn run() {
             app.manage(paths);
             app.manage(chrome::ChromeState::default());
             app.manage(mcp::McpState::default());
+            app.manage(persona::PersonaRuntime::default());
 
             // 🐾 시스템 트레이 아이콘 (MCP 서버 백그라운드 유지용)
             if let Ok(item_show) = MenuItem::with_id(app, "tray_show", "냥자막 열기", true, None::<&str>) {
@@ -64,24 +86,14 @@ pub fn run() {
                             .tooltip("냥자막 (NyangSub)")
                             .show_menu_on_left_click(false)
                             .on_menu_event(|app, event| match event.id.as_ref() {
-                                "tray_show" => {
-                                    if let Some(w) = app.get_webview_window("main") {
-                                        let _ = w.unminimize();
-                                        let _ = w.show();
-                                        let _ = w.set_focus();
-                                    }
-                                }
+                                "tray_show" => bring_main_to_front(app),
                                 "tray_mcp_toggle" => {
                                     let handle = app.clone();
                                     tauri::async_runtime::spawn(async move {
                                         let db = handle.state::<db::Db>();
                                         let paths = handle.state::<config::Paths>();
                                         let mcp = handle.state::<mcp::McpState>();
-                                        if mcp.is_running_internal().await {
-                                            mcp.stop(&db, &paths, Some(&handle)).await;
-                                        } else {
-                                            let _ = mcp.start(&db, &paths, Some(&handle)).await;
-                                        }
+                                        let _ = mcp.toggle(&db, &paths, Some(&handle)).await;
                                     });
                                 }
                                 "tray_quit" => app.exit(0),
@@ -95,11 +107,7 @@ pub fn run() {
                                 } = event
                                 {
                                     let app = tray.app_handle();
-                                    if let Some(w) = app.get_webview_window("main") {
-                                        let _ = w.unminimize();
-                                        let _ = w.show();
-                                        let _ = w.set_focus();
-                                    }
+                                    bring_main_to_front(app);
                                 }
                             });
                         if let Some(icon) = app.default_window_icon() {
@@ -234,7 +242,35 @@ pub fn run() {
             mcp::mcp_tailscale_install,
             mcp::mcp_tailscale_up,
             mcp::mcp_cua_status,
-            mcp::mcp_install_cua_driver
+            mcp::mcp_install_cua_driver,
+            mcp::mcp_run_pc_tool,
+            persona::persona_list_sessions,
+            persona::persona_create_session,
+            persona::persona_update_session,
+            persona::persona_delete_session,
+            persona::persona_list_messages,
+            persona::persona_delete_message,
+            persona::persona_delete_messages_from,
+            persona::persona_list_presets,
+            persona::persona_save_preset,
+            persona::persona_delete_preset,
+            persona::persona_list_memories,
+            persona::persona_add_memory,
+            persona::persona_delete_memory,
+            persona::persona_compress_session,
+            persona::persona_list_voices,
+            persona::persona_read_image,
+            persona::persona_save_clipboard_image,
+            persona::persona_capture_screen_preview,
+            persona::persona_tts_config_get,
+            persona::persona_tts_config_set,
+            persona::persona_user_name_get,
+            persona::persona_user_name_set,
+            persona::persona_synthesize_speech,
+            persona::persona_cancel_turn,
+            persona::persona_warm_session,
+            persona::persona_send_message,
+            app_force_quit
         ])
         .build(tauri::generate_context!())
         .expect("냥자막 실행 중 오류")

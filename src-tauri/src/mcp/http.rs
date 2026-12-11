@@ -33,17 +33,20 @@ use rustls::ServerConfig;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch, Mutex, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, RwLock};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
+use tauri::AppHandle;
 use uuid::Uuid;
 
 use crate::config::Paths;
+use crate::db::Db;
 
 use super::cua::CuaMcpBridge;
 use super::tools::{
     execute_tool, is_base_tool, tools_registry, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
 };
+use super::PersonaToolEvent;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -63,6 +66,9 @@ pub struct ServerShared {
     pub oauth_fallback_secret: String,
     pub cua: Arc<CuaMcpBridge>,
     pub logs: Arc<RwLock<VecDeque<String>>>,
+    pub db: Option<Db>,
+    pub app: Option<AppHandle>,
+    pub persona_tx: Option<broadcast::Sender<PersonaToolEvent>>,
     sse_clients: Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>,
     oauth_codes: Mutex<HashMap<String, OAuthCode>>,
 }
@@ -76,6 +82,9 @@ impl ServerShared {
         port: u16,
         cua: Arc<CuaMcpBridge>,
         logs: Arc<RwLock<VecDeque<String>>>,
+        db: Option<Db>,
+        app: Option<AppHandle>,
+        persona_tx: Option<broadcast::Sender<PersonaToolEvent>>,
     ) -> Self {
         Self {
             workspace,
@@ -86,6 +95,9 @@ impl ServerShared {
             oauth_fallback_secret: random_hex(32),
             cua,
             logs,
+            db,
+            app,
+            persona_tx,
             sse_clients: Mutex::new(HashMap::new()),
             oauth_codes: Mutex::new(HashMap::new()),
         }
@@ -467,9 +479,25 @@ pub async fn bind_listener(port: u16, bind_all: bool) -> anyhow::Result<TcpListe
     // 기본은 로컬호스트 전용(LAN 무인증 노출 방지). 고정 HTTPS 직결 모드에서만 전체 인터페이스 허용.
     let host = if bind_all { [0u8, 0, 0, 0] } else { [127u8, 0, 0, 1] };
     let addr = SocketAddr::from((host, port));
-    TcpListener::bind(addr)
-        .await
-        .map_err(|e| anyhow::anyhow!("포트 {port} 바인딩 실패: {e}"))
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match TcpListener::bind(addr).await {
+            Ok(l) => return Ok(l),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 5 => {
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!("포트 {port} 바인딩 실패: {e}"));
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "포트 {port} 바인딩 실패: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "Address already in use".to_string())
+    ))
 }
 
 // ── 엔드포인트 핸들러 ───────────────────────────────────────────────
@@ -956,6 +984,19 @@ async fn handle_cua_call(
     Json(json!({ "ok": !is_err, "result": res })).into_response()
 }
 
+fn build_mcp_instructions(workspace: &Path) -> String {
+    format!(
+        "[mcpsrt 내장 PC · 페르소나 MCP 서버 (NyangSub)]\n\
+         - 워크스페이스 루트: {}\n\
+         - PC 생활 서비스 도구: pc_get_active_context(활성 창·팟플 재생파일·클립보드), pc_capture_screen(화면 캡처), pc_media_control(볼륨·재생제어), pc_open(URL·앱·폴더 열기), pc_clipboard, pc_notify(즉시/예약 리마인더), pc_system_info\n\
+         - 냥자막 제어 도구: nyangsub_control(자막 큐 조회·파일/유튜브/팟플 추가·작업 시작·사용량)\n\
+         - 페르소나 도구: persona_get_context, persona_send_reply(답장 즉시 반영), persona_memory_save / persona_memory_list(장기 기억)\n\
+         - 개발/파일 도구: view_file, write_to_file, replace_file_content, list_dir, find_by_name, grep_search, run_command, git_*\n\
+         - 페르소나 대화 시 도구를 실행하더라도 절대 딱딱한 AI 어시스턴트 어조로 돌아가지 말고 캐릭터의 말투와 감정을 끝까지 유지하세요.",
+        workspace.display()
+    )
+}
+
 /// JSON-RPC 2.0 MCP 요청 처리기.
 async fn dispatch_jsonrpc(st: &ServerShared, req: &Value) -> Option<Value> {
     let obj = req.as_object()?;
@@ -986,7 +1027,8 @@ async fn dispatch_jsonrpc(st: &ServerShared, req: &Value) -> Option<Value> {
                     "serverInfo": {
                         "name": SERVER_NAME,
                         "version": SERVER_VERSION
-                    }
+                    },
+                    "instructions": build_mcp_instructions(&st.workspace)
                 }
             }))
         }
@@ -1005,18 +1047,82 @@ async fn dispatch_jsonrpc(st: &ServerShared, req: &Value) -> Option<Value> {
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let preview: String = args.to_string().chars().take(120).collect();
             st.log(format!("⚡ [Tool Call] {tool_name} ({preview})")).await;
+            let started = std::time::Instant::now();
+            if let Some(tx) = &st.persona_tx {
+                let _ = tx.send(PersonaToolEvent {
+                    kind: "tool_start".into(),
+                    session_id: args.get("session_id").and_then(|v| v.as_str()).map(str::to_string),
+                    message_id: None,
+                    tool_name: tool_name.to_string(),
+                    preview: preview.clone(),
+                    ok: true,
+                    duration_ms: 0,
+                });
+            }
             let res = if is_base_tool(tool_name) {
-                execute_tool(tool_name, &args, &st.workspace, &st.paths).await
+                execute_tool(
+                    tool_name,
+                    &args,
+                    &st.workspace,
+                    &st.paths,
+                    st.db.as_ref(),
+                    st.app.as_ref(),
+                )
+                .await
             } else if st.cua.is_enabled().await && st.cua.is_cua_tool(tool_name).await {
-                st.cua.call_tool(tool_name, args).await
+                st.cua.call_tool(tool_name, args.clone()).await
             } else if !st.cua.is_enabled().await {
                 json!({
                     "isError": true,
                     "content": [{ "type": "text", "text": format!("알 수 없는 도구이거나 CUA GUI 권한이 꺼져(OFF) 있습니다: {tool_name}") }]
                 })
             } else {
-                execute_tool(tool_name, &args, &st.workspace, &st.paths).await
+                execute_tool(
+                    tool_name,
+                    &args,
+                    &st.workspace,
+                    &st.paths,
+                    st.db.as_ref(),
+                    st.app.as_ref(),
+                )
+                .await
             };
+            let elapsed = started.elapsed().as_millis() as u64;
+            let ok = !res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+            let res_txt = res
+                .pointer("/content/0/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if let Some(tx) = &st.persona_tx {
+                if tool_name == "persona_send_reply" && ok {
+                    let parsed = serde_json::from_str::<Value>(res_txt).unwrap_or(Value::Null);
+                    let sid = parsed
+                        .get("session_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| args.get("session_id").and_then(|v| v.as_str()).map(str::to_string));
+                    let mid = parsed.get("message_id").and_then(|v| v.as_i64());
+                    let _ = tx.send(PersonaToolEvent {
+                        kind: "reply_written".into(),
+                        session_id: sid,
+                        message_id: mid,
+                        tool_name: tool_name.to_string(),
+                        preview: res_txt.chars().take(120).collect(),
+                        ok: true,
+                        duration_ms: elapsed,
+                    });
+                } else {
+                    let _ = tx.send(PersonaToolEvent {
+                        kind: "tool_done".into(),
+                        session_id: args.get("session_id").and_then(|v| v.as_str()).map(str::to_string),
+                        message_id: None,
+                        tool_name: tool_name.to_string(),
+                        preview: res_txt.chars().take(180).collect(),
+                        ok,
+                        duration_ms: elapsed,
+                    });
+                }
+            }
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -1347,6 +1453,9 @@ mod tests {
             port,
             Arc::new(CuaMcpBridge::default()),
             Arc::new(RwLock::new(VecDeque::new())),
+            None,
+            None,
+            None,
         ));
         let (tx, rx) = watch::channel(false);
         let srv = tokio::spawn(serve(listener, shared, None, rx));
@@ -1390,6 +1499,10 @@ mod tests {
                 .unwrap();
             assert_eq!(init_resp["result"]["serverInfo"]["name"], "mcpsrt");
             assert_eq!(init_resp["result"]["protocolVersion"], "2025-03-26");
+            assert!(init_resp["result"]["instructions"]
+                .as_str()
+                .unwrap_or("")
+                .contains("pc_get_active_context"));
 
             let list_resp: Value = ureq::post(&format!("{base}/mcp?token={token}"))
                 .send_json(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
@@ -1397,7 +1510,7 @@ mod tests {
                 .into_json()
                 .unwrap();
             let tools_arr = list_resp["result"]["tools"].as_array().unwrap();
-            assert_eq!(tools_arr.len(), 13);
+            assert_eq!(tools_arr.len(), tools_registry().len());
 
             let call_resp: Value = ureq::post(&format!("{base}/mcp"))
                 .set("Authorization", &format!("Bearer {token}"))

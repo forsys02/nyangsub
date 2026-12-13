@@ -300,6 +300,16 @@ export function IconShield({ size = 15, ...p }: IconProps) {
   );
 }
 
+export function IconHome({ size = 16, ...p }: IconProps) {
+  return (
+    <svg {...base(size)} {...p}>
+      <path d="M3 10.5 12 3l9 7.5" />
+      <path d="M5 9.5V21h14V9.5" />
+      <path d="M9.5 21v-6h5v6" />
+    </svg>
+  );
+}
+
 export function IconPersonaChat({ size = 16, ...p }: IconProps) {
   return (
     <svg {...base(size)} {...p}>

@@ -31,6 +31,7 @@ import {
   IconFolderOpen,
   IconFolderPlus,
   IconGlobe,
+  IconHome,
   IconInbox,
   IconLink,
   IconLogs,
@@ -49,6 +50,7 @@ import {
 } from "./Icons";
 import McpSettingsView, { type McpStatus } from "./McpSettingsView";
 import { PersonaChatView } from "./PersonaChatView";
+import { Room3DView } from "./Room3DView";
 
 export type JobState =
   | "ingested"
@@ -251,7 +253,7 @@ interface ReviewReport {
 
 type ToastKind = "info" | "success" | "error";
 type QueueFilter = "all" | "active" | "running" | "done" | "issue";
-type NavTab = "queue" | "inbox" | "persona" | "accounts" | "tools" | "mcp" | "logs" | "guide";
+type NavTab = "queue" | "inbox" | "persona" | "room" | "accounts" | "tools" | "mcp" | "logs" | "guide";
 
 const APP_VERSION = pkg.version;
 // 🎨 스킨 저장 키 (밝은 = 기본, 어두운 = 선택)
@@ -333,6 +335,10 @@ export default function App() {
   useEffect(() => {
     if (tab === "persona" && !personaMounted) setPersonaMounted(true);
   }, [tab, personaMounted]);
+  const [roomMounted, setRoomMounted] = useState(false);
+  useEffect(() => {
+    if (tab === "room" && !roomMounted) setRoomMounted(true);
+  }, [tab, roomMounted]);
   const [filter, setFilter] = useState<QueueFilter>("all");
   const [search, setSearch] = useState("");
   const [sorting, setSorting] = useState<SortingState>([]);
@@ -691,20 +697,26 @@ export default function App() {
 
   // 백그라운드 수신(구드 워처)이 자막을 가져오면 목록·로그를 새로 고친다.
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     listen("queue-changed", () => {
       void load();
       void loadEvents();
     })
       .then((u) => {
-        unlisten = u;
+        if (cancelled) u();
+        else unlisten = u;
       })
       .catch(() => {});
-    return () => unlisten?.();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, [load, loadEvents]);
 
   // 필수 외부 도구(rclone·ffmpeg) 자동 다운로드 진행 상황.
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     listen<{ phase: string; message?: string }>("deps-status", (e) => {
       const { phase, message } = e.payload;
@@ -716,10 +728,14 @@ export default function App() {
       );
     })
       .then((u) => {
-        unlisten = u;
+        if (cancelled) u();
+        else unlisten = u;
       })
       .catch(() => {});
-    return () => unlisten?.();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, [showToast]);
 
   const loadAccounts = useCallback(async () => {
@@ -1839,7 +1855,7 @@ export default function App() {
       const kl = e.key.toLowerCase();
 
       // 숫자 1~9: 좌측 탭 빠른 전환 (9=페르소나 채팅)
-      if (e.key >= "1" && e.key <= "9") {
+      if (e.key >= "0" && e.key <= "9") {
         e.preventDefault();
         const map: Record<string, () => void> = {
           "1": () => { setTab("queue"); setFilter("all"); },
@@ -1851,6 +1867,7 @@ export default function App() {
           "7": () => setTab("logs"),
           "8": () => setTab("guide"),
           "9": () => setTab("persona"),
+          "0": () => setTab("room"),
         };
         map[e.key]?.();
         return;
@@ -2222,6 +2239,22 @@ export default function App() {
           >
             <IconPersonaChat />
             <span>페르소나 채팅</span>
+          </button>
+          <button
+            className={`nav-item ${tab === "room" ? "active" : ""}`}
+            onClick={() => {
+              hideNavTooltip();
+              setTab("room");
+            }}
+            onMouseEnter={(e) => showNavTooltip(e, "3D 방", "0")}
+            onMouseLeave={hideNavTooltip}
+            onFocus={(e) => showNavTooltip(e, "3D 방", "0")}
+            onBlur={hideNavTooltip}
+            title={tab === "persona" ? undefined : "릴리의 3D 거실 — 얼굴 보면서 채팅하고 릴리 목소리로 듣기"}
+            aria-label="3D 방"
+          >
+            <IconHome />
+            <span>3D 방</span>
           </button>
 
           <div className="nav-section-label">관리</div>
@@ -3354,6 +3387,18 @@ export default function App() {
                 droppedFiles={personaDroppedFiles}
                 onConsumeDroppedFiles={() => setPersonaDroppedFiles([])}
               />
+            )}
+          </div>
+
+          <div
+            style={{
+              display: tab === "room" ? "flex" : "none",
+              flex: 1,
+              minHeight: 0,
+            }}
+          >
+            {(tab === "room" || roomMounted) && (
+              <Room3DView onToast={showToast} active={tab === "room"} />
             )}
           </div>
 

@@ -6,7 +6,6 @@
 //!
 //! [규칙] AGENTS.md §공개/비공개 배포 경계: 이 파일은 서버/계정 정보를 담지 않는다.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 

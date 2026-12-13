@@ -53,6 +53,7 @@ impl SkillDoc {
         hex(&Sha256::digest(joined.as_bytes()))
     }
 
+    #[allow(dead_code)]
     pub fn field_hashes(&self) -> (String, String, String) {
         (
             hex(&Sha256::digest(self.name.as_bytes())),
@@ -71,6 +72,7 @@ pub fn normalize(raw: &str) -> String {
     body[start..end].join("\n")
 }
 
+#[allow(dead_code)]
 pub fn hash_file(path: &std::path::Path) -> anyhow::Result<String> {
     let raw = std::fs::read_to_string(path)?;
     Ok(SkillDoc::parse(&raw)?.hash())

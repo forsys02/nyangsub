@@ -271,8 +271,10 @@ pub fn run() {
             persona::persona_user_name_get,
             persona::persona_user_name_set,
             persona::persona_synthesize_speech,
+            persona::persona_muse_voice,
             persona::persona_cancel_turn,
             persona::persona_warm_session,
+            persona::persona_bootstrap_session,
             persona::persona_send_message,
             app_force_quit
         ])

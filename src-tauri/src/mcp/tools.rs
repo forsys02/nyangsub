@@ -2693,7 +2693,17 @@ async fn tool_pc_file_ops(args: &Value, workspace: &Path) -> Value {
             if (action == "move" || action == "rename") && is_dangerous_system_path(&src) {
                 return err_text(format!("보안상 시스템 경로는 이동/이름변경할 수 없습니다: {}", src.display()));
             }
-            if dst.exists() && !overwrite {
+            if overwrite && is_dangerous_system_path(&dst) {
+                return err_text(format!("보안상 시스템 경로를 덮어쓸 수 없습니다: {}", dst.display()));
+            }
+            let same_target = match (std::fs::canonicalize(&src), std::fs::canonicalize(&dst)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+            if same_target && action == "copy" {
+                return err_text(format!("원본과 대상이 같은 경로입니다: {}", dst.display()));
+            }
+            if dst.exists() && !overwrite && !same_target {
                 return err_text(format!("대상이 이미 존재합니다 (overwrite=true 로 덮어쓰기 가능): {}", dst.display()));
             }
             if let Some(parent) = dst.parent() {
@@ -2718,20 +2728,31 @@ async fn tool_pc_file_ops(args: &Value, workspace: &Path) -> Value {
                         }
                     }
                 } else {
-                    if dst_c.exists() && overwrite {
-                        if dst_c.is_dir() {
-                            let _ = std::fs::remove_dir_all(&dst_c);
-                        } else {
-                            let _ = std::fs::remove_file(&dst_c);
+                    if same_target {
+                        if src_c.to_string_lossy() == dst_c.to_string_lossy() {
+                            return ok_text(json!({ "ok": true, "action": act_owned, "from": src_c.to_string_lossy(), "to": dst_c.to_string_lossy(), "unchanged": true }).to_string());
                         }
+                        return match std::fs::rename(&src_c, &dst_c) {
+                            Ok(()) => ok_text(json!({ "ok": true, "action": act_owned, "from": src_c.to_string_lossy(), "to": dst_c.to_string_lossy() }).to_string()),
+                            Err(e) => err_text(format!("이름변경 실패: {e}")),
+                        };
                     }
                     match std::fs::rename(&src_c, &dst_c) {
                         Ok(()) => ok_text(json!({ "ok": true, "action": act_owned, "from": src_c.to_string_lossy(), "to": dst_c.to_string_lossy() }).to_string()),
                         Err(_) => {
-                            // 다른 드라이브 간 이동(EXDEV): 복사 후 원본 삭제
+                            // 대상이 디렉토리이거나 다른 드라이브 간 이동(EXDEV)인 경우
                             let res = if src_c.is_dir() {
-                                copy_dir_recursive(&src_c, &dst_c, overwrite)
-                                    .and_then(|_| std::fs::remove_dir_all(&src_c))
+                                if dst_c.exists() && overwrite {
+                                    let _ = if dst_c.is_dir() {
+                                        std::fs::remove_dir_all(&dst_c)
+                                    } else {
+                                        std::fs::remove_file(&dst_c)
+                                    };
+                                }
+                                std::fs::rename(&src_c, &dst_c).or_else(|_| {
+                                    copy_dir_recursive(&src_c, &dst_c, overwrite)
+                                        .and_then(|_| std::fs::remove_dir_all(&src_c))
+                                })
                             } else {
                                 std::fs::copy(&src_c, &dst_c)
                                     .and_then(|_| std::fs::remove_file(&src_c))

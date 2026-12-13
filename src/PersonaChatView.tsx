@@ -4,6 +4,26 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { McpStatus } from "./McpSettingsView";
 import { PersonaMarkdown } from "./PersonaMarkdown";
+import { claimVoice, museVoiceTimeoutMs, registerVoiceOwner, splitSpeechChunks, unregisterVoiceOwner } from "./voiceBus";
+import { cleanSessionTitle, filterSystemMemoMessages } from "./memoFilter";
+import { TypingIndicator } from "./TypingIndicator";
+import { PersonaSceneBox, stripSceneTag } from "./PersonaSceneBox";
+// 목소리 테스트 샘플: 목소리마다 5초짜리 공통 샘플을 앱에 포함해 둔다.
+// 페르소나별 지정 없이, 호출 시 생성하지 않고 바로 재생한다.
+const VOICE_SAMPLE_MODULES = import.meta.glob<string>("./assets/voice-samples/*.mp3", {
+  eager: true,
+  query: "?url",
+  import: "default",
+});
+const VOICE_SAMPLE_URLS: Record<string, string> = {};
+for (const [path, url] of Object.entries(VOICE_SAMPLE_MODULES)) {
+  const name = path.split("/").pop()?.replace(/\.mp3$/, "");
+  if (name) VOICE_SAMPLE_URLS[name] = url;
+}
+function voiceSampleUrl(voiceId: string): string | null {
+  const key = voiceId.startsWith("muse:") ? `muse-${voiceId.slice(5)}` : voiceId;
+  return VOICE_SAMPLE_URLS[key] ?? null;
+}
 
 interface PendingQueuedTurn {
   id: number;
@@ -36,6 +56,7 @@ export interface PersonaSession {
   greeting: string | null;
   created_at: string;
   updated_at: string;
+  engine?: string;
 }
 
 export interface ToolCallRecord {
@@ -70,6 +91,7 @@ export interface PersonaPreset {
   is_builtin: boolean;
   created_at: string;
   updated_at: string;
+  engine?: string;
 }
 
 export interface PersonaMemory {
@@ -102,6 +124,7 @@ interface PersonaTurnResult {
   user_message: PersonaMessage;
   assistant_message: PersonaMessage;
   chat_url: string | null;
+  voice_data_url?: string | null;
   elapsed_ms: number;
   used_mcp: boolean;
   tool_calls: ToolCallRecord[];
@@ -184,12 +207,17 @@ function josa(word: string, withBatchim: string, withoutBatchim: string): string
 
 function cleanTextForSpeech(text: string): string {
   return text
+    .replace(/```svg[\s\S]*?```/gi, " ")
+    .replace(/<svg[\s\S]*?<\/svg>/gi, " ")
+    .replace(/\s*\[장면:[^\]]*\]\s*/g, " ")
     .replace(/```[\s\S]*?```/g, " 코드 블록 ")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1")
     .replace(/https?:\/\/\S+/g, "링크")
     .replace(/\s*\|\|\s*/g, " ")
-    .replace(/[*_~#>|]/g, "")
+    // 취소선(~~)만 풀고, TTS 억양을 살리는 물결표(~)·느낌표(!/!!)·말줄임표(...)·물음표(?/?!)는 보존
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/[*_#>|]/g, "")
     .replace(/\(([가-힣][^()\n]{1,90}(?:며|면서|웃|미소|한숨|속삭|끄덕|바라|고개|눈|손|작게|조용히|살짝|잠시|피식|씩|후후|흐음)[^()\n]{0,20})\)/g, "")
     .replace(/\s+/g, " ")
     .trim();
@@ -200,7 +228,8 @@ function cleanTextForSpeech(text: string): string {
  * - 짧은 대화형 응답이 빈 줄(\n\n)이나 '||'로 2~4토막 나뉘어 있을 때만 개별 말풍선으로 분리한다.
  * - 코드 블록·표·제목·목록·긴 설명글은 그대로 1개 말풍선으로 유지해 가독성을 보호한다.
  */
-function splitTikitakaBubbles(content: string, allowMulti: boolean): string[] {
+function splitTikitakaBubbles(rawContent: string, allowMulti: boolean): string[] {
+  const content = stripSceneTag(rawContent);
   if (!allowMulti) return [content];
   const trimmed = content.trim();
   if (!trimmed) return [content];
@@ -281,6 +310,7 @@ export function PersonaChatView({
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<PersonaMessage[]>([]);
   const [imageMap, setImageMap] = useState<Record<string, string>>({});
+  const [failedImagePaths, setFailedImagePaths] = useState<Record<string, boolean>>({});
   const [input, setInput] = useState("");
   const [editingFromId, setEditingFromId] = useState<number | null>(null);
   const [requestImage, setRequestImage] = useState(false);
@@ -289,6 +319,21 @@ export function PersonaChatView({
   const [autoVoice, setAutoVoice] = useState(false);
   const [listening, setListening] = useState(false);
   const [speakingMsgId, setSpeakingMsgId] = useState<number | null>(null);
+  // Muse 릴리 목소리 온디맨드 버튼 (프로토타입)
+  const [museVoiceEnabled, setMuseVoiceEnabled] = useState<boolean>(() => {
+    try { return window.localStorage.getItem("nyangsub_muse_voice") !== "off"; } catch { return true; }
+  });
+  const [museVoiceState, setMuseVoiceState] = useState<Record<number, "loading" | "playing" | "error">>({});
+  // 꾹 눌린 상태로 고정되는 토글: 켜면 이후 답장이 자동으로 릴리 목소리+자막으로 재생된다.
+  const [museVoiceAuto, setMuseVoiceAuto] = useState<boolean>(() => {
+    try { return window.localStorage.getItem("nyangsub_muse_voice_auto") === "on"; } catch { return false; }
+  });
+  // 자막 동시 표시: 재생 중인 메시지의 글자를 음성에 맞춰 한 글자씩 드러낸다.
+  const [museSubtitle, setMuseSubtitle] = useState<{ msgId: number; shown: number } | null>(null);
+  const museVoiceAutoRef = useRef(museVoiceAuto);
+  museVoiceAutoRef.current = museVoiceAuto;
+  const museVoiceEnabledRef = useRef(museVoiceEnabled);
+  museVoiceEnabledRef.current = museVoiceEnabled;
   const [attachedImagePath, setAttachedImagePath] = useState<string | null>(null);
   const [attachedImagePreview, setAttachedImagePreview] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -421,6 +466,8 @@ export function PersonaChatView({
   } | null>(null);
   const [editColor, setEditColor] = useState(DEFAULT_ACCENT);
   const [editVoice, setEditVoice] = useState("ko-KR-SunHiNeural");
+  const [voicePickerOpen, setVoicePickerOpen] = useState(false);
+  const [voiceTestId, setVoiceTestId] = useState<string | null>(null);
   const [editRate, setEditRate] = useState("+4%");
   const [editSpeed, setEditSpeed] = useState("fast");
   const [editMcpMode, setEditMcpMode] = useState("auto");
@@ -448,12 +495,20 @@ export function PersonaChatView({
   const [ttsKeysInput, setTtsKeysInput] = useState("");
 
   const listEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  // [fix] 사용자가 아래쪽에 붙어 있을 때만 자동 스크롤한다 (위로 올려 읽는 중이면 방해 금지)
+  const stickToBottomRef = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingSendAfterComposeRef = useRef(false);
   const streamBubbleCountRef = useRef(0);
   const recognitionRef = useRef<any>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const ttsReqIdRef = useRef(0);
+  const museVoiceLoadingRef = useRef(false);
+  const museVoiceOwnerRef = useRef(0); // 로딩 플래그 소유 요청 id (정지 후 새 요청과 경합 방지) // 릴리 목소리 중복 클릭 방지 (전역)
+  // 재생/로딩 중 새 요청이 오면 버리지 않고 최신 1건을 대기시켰다가 이어서 재생 (씹힘 방지)
+  const museVoicePendingRef = useRef<Array<{ text: string; msgId: number; subtitle?: boolean; dataUrl?: string | null }>>([]);
+  const museSubtitleTimerRef = useRef<number | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const prevDraftSessionRef = useRef<string | null>(null);
   const DRAFTS_STORAGE_KEY = "nyangsub_persona_drafts_v1";
@@ -498,7 +553,7 @@ export function PersonaChatView({
   // 활성 세션 변경 시 우측 편집 초안 동기화
   useEffect(() => {
     if (!activeSession) return;
-    setEditTitle(activeSession.title);
+    setEditTitle(cleanSessionTitle(activeSession.title, activeSession.persona_name));
     setEditName(activeSession.persona_name);
     setEditPrompt(activeSession.persona_prompt);
     setEditStyle(activeSession.speech_style || "her");
@@ -552,7 +607,7 @@ export function PersonaChatView({
     })();
   }, [droppedFiles, onConsumeDroppedFiles, onToast]);
 
-  function stopSpeaking() {
+  function stopSpeaking(keepPending = false) {
     ttsReqIdRef.current += 1;
     if (audioRef.current) {
       try {
@@ -567,7 +622,26 @@ export function PersonaChatView({
       window.speechSynthesis.cancel();
     }
     setSpeakingMsgId(null);
+    setMuseVoiceState({});
+    if (!keepPending) museVoicePendingRef.current = [];
+    // 로딩 중 정지해도 다음 요청이 막히지 않게 플래그를 푼다.
+    // (기존에는 백엔드 응답이 올 때까지 최대 150초간 새 요청이 대기열에만 쌓였다.)
+    museVoiceLoadingRef.current = false;
+    museVoiceOwnerRef.current = 0;
+    if (museSubtitleTimerRef.current !== null) {
+      window.clearInterval(museSubtitleTimerRef.current);
+      museSubtitleTimerRef.current = null;
+    }
+    setMuseSubtitle(null);
   }
+
+  // [fix] 화면 간 음성 중재: 3D 방이 말을 시작하면 이 화면 음성도 멈춘다.
+  useEffect(() => {
+    registerVoiceOwner("persona-chat", stopSpeaking);
+    return () => unregisterVoiceOwner("persona-chat");
+    // stopSpeaking 은 ref/세터만 쓰므로 최초 렌더 클로저로 충분하다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // 1순위: Gemini AI 사람 목소리(무료 키 1회 호출) → 2순위: MS Neural TTS (edge_tts) 폴백
   // 로컬 OS 기계음(speechSynthesis)은 사용하지 않는다.
@@ -579,6 +653,7 @@ export function PersonaChatView({
     stopSpeaking();
     const cleaned = cleanTextForSpeech(text);
     if (!cleaned) return;
+    claimVoice("persona-chat"); // 3D 방 음성이 재생 중이면 먼저 멈춘다
     const reqId = ++ttsReqIdRef.current;
     if (msgId !== undefined) setSpeakingMsgId(msgId);
 
@@ -614,6 +689,8 @@ export function PersonaChatView({
           audioRef.current = audio;
           audio.onended = () => resolve();
           audio.onerror = () => reject(new Error("audio playback error"));
+          // 다른 화면 음성 시작(중재 버스)으로 pause 되어도 대기 Promise 가 풀리게 한다.
+          audio.onpause = () => resolve();
           audio.play().catch(reject);
         });
       }
@@ -624,7 +701,235 @@ export function PersonaChatView({
     } catch (e) {
       if (ttsReqIdRef.current !== reqId) return;
       setSpeakingMsgId(null);
-      onToast(`음성 합성 실패: ${String(e)}`, "error", 4500);
+      onToast("음성 합성에 실패했어요.", "error", 3000);
+    }
+  }
+
+
+  function toggleMuseVoiceAuto() {
+    setMuseVoiceAuto((v) => {
+      const next = !v;
+      try { window.localStorage.setItem("nyangsub_muse_voice_auto", next ? "on" : "off"); } catch {}
+      if (next) {
+        try { window.localStorage.setItem("nyangsub_muse_voice", "on"); } catch {}
+        setMuseVoiceEnabled(true);
+      } else {
+        // 고정 해제 시 재생/자막을 멈추고 글자를 한 번에 다 보여준다.
+        stopSpeaking();
+      }
+      return next;
+    });
+  }
+
+  // 목소리 테스트: 앱에 포함된 공통 샘플을 바로 재생한다 (생성 대기 없음).
+  async function testVoice(v: VoiceOption) {
+    const url = voiceSampleUrl(v.id);
+    if (!url) {
+      onToast("이 목소리의 샘플이 아직 없어요.", "error", 2500);
+      return;
+    }
+    setVoiceTestId(v.id);
+    try {
+      stopSpeaking(true);
+      const audio = new Audio(url);
+      audioRef.current = audio;
+      await new Promise<void>((resolve) => {
+        audio.onended = () => resolve();
+        audio.onerror = () => resolve();
+        audio.onpause = () => resolve();
+        audio.play().catch(() => resolve());
+      });
+      if (audioRef.current === audio) audioRef.current = null;
+    } finally {
+      setVoiceTestId(null);
+    }
+  }
+
+  function chooseVoice(id: string) {
+    setEditVoice(id);
+    void saveSessionSettings({ voice: id }, true);
+    const v = voices.find((x) => x.id === id);
+    onToast(`목소리를 ${v?.label ?? id}(으)로 바꿨어요.`, "success", 2500);
+  }
+
+  async function speakMuseVoice(text: string, msgId: number, subtitle = false, preloadedDataUrl?: string | null, voiceOverride?: string) {
+    if (museVoiceState[msgId] === "playing") {
+      stopSpeaking();
+      return;
+    }
+    if (museVoiceState[msgId] === "loading" && museVoiceLoadingRef.current) return;
+    if (museVoiceLoadingRef.current) {
+      // 다른 메시지 로딩/재생 중이면 버리지 않고 큐에 대기 (덮어쓰면 중간 턴 음성이 사라진다)
+      if (!museVoicePendingRef.current.some((q) => q.msgId === msgId)) {
+        museVoicePendingRef.current.push({ text, msgId, subtitle, dataUrl: preloadedDataUrl });
+      }
+      // 대기 중에도 전체 글이 먼저 보이지 않게 자막 숨김부터 건다.
+      if (subtitle) setMuseSubtitle({ msgId, shown: 0 });
+      setMuseVoiceState({ [msgId]: "loading" });
+      return;
+    }
+    stopSpeaking(true); // 큐에 쌓인 다음 턴 음성은 지우지 않는다
+    // 긴 답장은 문장 단위 조각으로 나눠 순서대로 요청·재생한다.
+    // (통째로 요청하면 생성/폴링 타임아웃에 걸려 오류가 났다.)
+    // 한 턴 처리: 답장과 함께 온 음성이 있으면 릴리 목소리 채팅에 요청하지 않고 바로 재생한다.
+    const displayText = stripSceneTag(text);
+    const chunks = preloadedDataUrl
+      ? [{ text: displayText, start: 0, end: displayText.length, cleaned: cleanTextForSpeech(displayText) }]
+      : splitSpeechChunks(displayText)
+          .map((c) => ({ ...c, cleaned: cleanTextForSpeech(c.text) }))
+          .filter((c) => c.cleaned.length > 0);
+    if (chunks.length === 0) return;
+    claimVoice("persona-chat"); // 3D 방 음성이 재생 중이면 먼저 멈춘다
+    const reqId = ++ttsReqIdRef.current;
+    museVoiceLoadingRef.current = true;
+    museVoiceOwnerRef.current = reqId;
+    setMuseVoiceState({ [msgId]: "loading" });
+    // 자막 모드: 음성이 준비되는 동안 글자를 숨겼다가 재생과 동시에 드러낸다.
+    setMuseSubtitle(subtitle ? { msgId, shown: 0 } : null);
+
+    type MuseRes = {
+      status: string;
+      data_url: string | null;
+      engine: string;
+      elapsed_ms: number;
+      cached: boolean;
+      message: string;
+    };
+    const fetchChunkOnce = (cleaned: string): Promise<MuseRes> =>
+      Promise.race([
+        invoke<MuseRes>("persona_muse_voice", {
+          text: cleaned,
+          personaName: activeSession?.persona_name ?? "",
+          voice: voiceOverride ?? activeSession?.voice ?? "",
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error("음성 요청 시간 초과 — 다음 조각으로 넘어갑니다")),
+            museVoiceTimeoutMs(cleaned) + 10_000,
+          ),
+        ),
+      ]);
+    const fetchChunk = async (cleaned: string): Promise<MuseRes> => {
+      let res = await fetchChunkOnce(cleaned);
+      // 앞선 긴 요청이 전용 Chrome을 잡고 있으면 잠시 뒤 재시도한다.
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (res.status === "ok" || !res.message.includes("다른 작업 중")) break;
+        await new Promise((r) => setTimeout(r, 5000));
+        if (ttsReqIdRef.current !== reqId) break;
+        res = await fetchChunkOnce(cleaned);
+      }
+      return res;
+    };
+
+    let playedAny = false;
+    let lastError = "";
+    try {
+      // 다음 조각은 현재 조각 재생 중에 미리 받아 끊김을 줄인다.
+      let nextFetch: Promise<MuseRes> | null = preloadedDataUrl
+        ? Promise.resolve({ status: "ok", data_url: preloadedDataUrl, engine: "muse_one_turn", elapsed_ms: 0, cached: false, message: "" })
+        : fetchChunk(chunks[0].cleaned);
+      nextFetch.catch(() => {});
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        let res: MuseRes;
+        try {
+          res = await nextFetch!;
+        } catch (e) {
+          // 실패한 조각은 건너뛰고 다음 문장으로 넘어간다.
+          lastError = String(e);
+          nextFetch = !preloadedDataUrl && i + 1 < chunks.length ? fetchChunk(chunks[i + 1].cleaned) : null;
+        nextFetch?.catch(() => {});
+          nextFetch?.catch(() => {});
+          if (subtitle) setMuseSubtitle({ msgId, shown: chunk.end });
+          continue;
+        }
+        nextFetch = !preloadedDataUrl && i + 1 < chunks.length ? fetchChunk(chunks[i + 1].cleaned) : null;
+        if (ttsReqIdRef.current !== reqId) return;
+        if (res.status === "login_required") {
+          setMuseSubtitle(null);
+          setMuseVoiceState({ [msgId]: "error" });
+          onToast(res.message, "info", 6000);
+          return;
+        }
+        if (res.status !== "ok" || !res.data_url) {
+          lastError = res.message || "릴리 목소리를 받지 못했어요.";
+          if (subtitle) setMuseSubtitle({ msgId, shown: chunk.end });
+          continue;
+        }
+        playedAny = true;
+        setMuseVoiceState({ [msgId]: "playing" });
+        await new Promise<void>((resolve) => {
+          const audio = new Audio(res.data_url!);
+          audioRef.current = audio;
+          let done = false;
+          const span = Math.max(1, chunk.end - chunk.start);
+          const startedAt = performance.now();
+          if (subtitle) {
+            // 자막은 이 조각 구간 안에서 음성 진행에 맞춰 드러낸다.
+            museSubtitleTimerRef.current = window.setInterval(() => {
+              const dur = audio.duration;
+              const ratio =
+                Number.isFinite(dur) && dur > 0
+                  ? audio.currentTime / dur
+                  : (performance.now() - startedAt) / 1000 / Math.max(1, span * 0.18);
+              setMuseSubtitle({
+                msgId,
+                shown: Math.min(
+                  chunk.end,
+                  chunk.start + Math.max(1, Math.ceil(ratio * span)),
+                ),
+              });
+            }, 50);
+          }
+          const finish = () => {
+            if (done) return;
+            done = true;
+            if (museSubtitleTimerRef.current !== null) {
+              window.clearInterval(museSubtitleTimerRef.current);
+              museSubtitleTimerRef.current = null;
+            }
+            if (subtitle) setMuseSubtitle({ msgId, shown: chunk.end });
+            resolve();
+          };
+          audio.onended = finish;
+          audio.onerror = finish;
+          // stopSpeaking()의 pause로도 풀려야 다음 대기 요청이 막히지 않는다.
+          audio.onpause = finish;
+          audio.play().catch(finish);
+        });
+        if (ttsReqIdRef.current !== reqId) return;
+      }
+      setMuseSubtitle(null);
+      if (ttsReqIdRef.current === reqId) {
+        audioRef.current = null;
+        if (playedAny) {
+          setMuseVoiceState({});
+        } else {
+          setMuseVoiceState({ [msgId]: "error" });
+          if (lastError) console.warn("[muse-voice]", lastError);
+          onToast("릴리 목소리를 받지 못했어요.", "error", 3000);
+        }
+      }
+    } catch (e) {
+      if (ttsReqIdRef.current !== reqId) return;
+      setMuseSubtitle(null);
+      setMuseVoiceState({ [msgId]: "error" });
+      onToast("릴리 목소리를 받지 못했어요.", "error", 3000);
+    } finally {
+      // 정지 후 새 요청이 이미 시작했으면 그쪽 상태를 건드리지 않는다.
+      if (museVoiceOwnerRef.current === reqId) {
+        museVoiceLoadingRef.current = false;
+        museVoiceOwnerRef.current = 0;
+        // 어떤 경로로 끝나도 로딩(⏳)이 남지 않게 한다.
+        setMuseVoiceState((prev) =>
+          prev[msgId] === "loading" ? { [msgId]: "error" } : prev,
+        );
+        // 재생/로딩 중에 들어온 다음 요청이 있으면 이어서 재생한다 (씹힘 방지).
+        const pending = museVoicePendingRef.current.shift();
+        if (pending && pending.msgId !== msgId) {
+          void speakMuseVoice(pending.text, pending.msgId, pending.subtitle, pending.dataUrl);
+        }
+      }
     }
   }
 
@@ -709,7 +1014,9 @@ export function PersonaChatView({
   const loadMessages = useCallback(
     async (sid: string) => {
       try {
-        const msgs = await invoke<PersonaMessage[]>("persona_list_messages", { sessionId: sid });
+        const msgs = filterSystemMemoMessages(
+          await invoke<PersonaMessage[]>("persona_list_messages", { sessionId: sid }),
+        );
         if (activeIdRef.current && activeIdRef.current !== sid) return;
         setMessages(msgs);
         // 이미지 캐시 상한(40장) 유지해 장기 사용 시 메모리 누적 방지
@@ -825,16 +1132,48 @@ export function PersonaChatView({
   //   맨 위에서 맨 아래까지 훑고 내려가 "주루룩" 보였다 → 세션 전환 직후의 첫 스크롤은
   //   애니메이션 없이 즉시 마지막 페이지로 점프하고, 이후 새 메시지/스트리밍만 기존 동작 유지.
   const jumpToEndRef = useRef(true);
+  function scrollChatToEnd(behavior: ScrollBehavior = "auto") {
+    const el = messagesScrollRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior });
+    } else {
+      listEndRef.current?.scrollIntoView({ behavior, block: "end" });
+    }
+  }
+  function handleMessagesScroll() {
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    stickToBottomRef.current =
+      el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+  }
   useEffect(() => {
     jumpToEndRef.current = true;
+    stickToBottomRef.current = true;
   }, [activeId]);
   useEffect(() => {
-    const instant = jumpToEndRef.current || !!stream;
-    listEndRef.current?.scrollIntoView({ behavior: instant ? "auto" : "smooth" });
+    const last = messages[messages.length - 1];
+    // 세션 진입 점프와 내가 막 보낸 메시지는 강제, 그 외에는 아래쪽에 붙어 있을 때만 따라간다.
+    const force = jumpToEndRef.current || (sending && last?.role === "user");
+    if (!force && !stickToBottomRef.current) return;
+    if (force) stickToBottomRef.current = true;
+    // [fix] 자막 진행(museSubtitle.shown)과 멀티 말풍선 등장(revealState)도 의존성에 넣어
+    //   긴 답장이 페이지를 넘어 자막으로 드러날 때 계속 아래로 따라간다.
+    const instant = force || !!stream || !!museSubtitle;
+    const raf = window.requestAnimationFrame(() =>
+      scrollChatToEnd(instant ? "auto" : "smooth"),
+    );
     if (jumpToEndRef.current && messages.length > 0) {
       jumpToEndRef.current = false;
     }
-  }, [messages, sending, stream?.partial_text]);
+    return () => window.cancelAnimationFrame(raf);
+  }, [
+    messages,
+    sending,
+    stream?.partial_text,
+    museSubtitle?.msgId,
+    museSubtitle?.shown,
+    revealState?.visible,
+  ]);
 
   // 멀티 말풍선 순차 "톡, 톡" 등장 타이머 (새 답장이 한꺼번에 도착했을 때 자연스러운 카톡 호흡 부여)
   useEffect(() => {
@@ -845,7 +1184,6 @@ export function PersonaChatView({
         const next = cur.visible + 1;
         return next >= cur.total ? null : { ...cur, visible: next };
       });
-      listEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
     }, 360);
     return () => window.clearTimeout(t);
   }, [revealState]);
@@ -864,11 +1202,39 @@ export function PersonaChatView({
         modelSpeed: "fast",
         mcpMode: "auto",
         greeting: p.greeting || null,
+        engine: p.engine || "gemini",
       });
       setCreating(false);
       setCustomOpen(false);
       await refreshSessions(created.id);
       await loadMessages(created.id);
+      // 최초 방 개설: 백그라운드로 구글 세션/뮤즈 사이드 채팅을 체크해 없으면 미리 만들고,
+      // 페르소나가 첫인사로 먼저 말을 걸며 말소리도 낸다.
+      const boot = invoke("persona_bootstrap_session", { sessionId: created.id }).catch(() => {});
+      if (p.greeting?.trim()) {
+        // 첫인사 음성은 앱 캐시에 저장해 두고, 목소리 버튼/고정 토글이 켜진 경우에만 재생한다.
+        // 저장된 음성이 있으면 바로 재생되고, 없으면 생성 후 저장된다.
+        const greet = p.greeting.trim();
+        if ((p.engine || "gemini") === "muse") {
+          const voiceOn = museVoiceEnabledRef.current || museVoiceAutoRef.current;
+          void boot.then(() =>
+            voiceOn
+              ? speakMuseVoice(greet, 0, false)
+              : invoke("persona_muse_voice", { text: greet, personaName: p.name, voice: p.voice }).catch(() => {})
+          );
+        } else if (autoVoice || museVoiceAutoRef.current) {
+          void speakText(greet, undefined, p.voice, p.voice_rate);
+        } else {
+          // 소리 없이 캐시만 미리 채워 둔다.
+          void invoke("persona_synthesize_speech", {
+            text: greet,
+            voice: p.voice,
+            rate: p.voice_rate,
+            speechStyle: p.speech_style,
+            personaName: p.name,
+          }).catch(() => {});
+        }
+      }
     } catch (e) {
       onToast(`대화방 생성 실패: ${String(e)}`, "error");
     }
@@ -892,6 +1258,7 @@ export function PersonaChatView({
           is_builtin: false,
           created_at: "",
           updated_at: "",
+          engine: "gemini",
         },
       });
       await loadPresets();
@@ -974,6 +1341,7 @@ export function PersonaChatView({
         speech_style: p.speech_style,
         reply_length: recommendedReplyLength(p.category),
         clear_chat_url: true,
+        engine: p.engine || "gemini",
       },
       true
     );
@@ -998,6 +1366,7 @@ export function PersonaChatView({
           is_builtin: false,
           created_at: "",
           updated_at: "",
+          engine: "gemini",
         },
       });
       await loadPresets();
@@ -1287,6 +1656,12 @@ export function PersonaChatView({
           sessionId: targetSessionId,
           fromId: editTargetId,
         });
+        // 삭제된 과거 턴이 Gemini 웹 스레드 문맥에 남지 않도록 chat_url 초기화 (DB 히스토리로 깨끗이 복원)
+        const resetSess = await invoke<PersonaSession>("persona_update_session", {
+          sessionId: targetSessionId,
+          patch: { clear_chat_url: true },
+        });
+        setSessions((prev) => prev.map((s) => (s.id === resetSess.id ? resetSess : s)));
       }
       const res = await invoke<PersonaTurnResult>("persona_send_message", {
         sessionId: targetSessionId,
@@ -1311,7 +1686,17 @@ export function PersonaChatView({
         targetSession?.reply_length === "tikitaka" || targetSession?.reply_length === "short";
       const splitParts = splitTikitakaBubbles(res.assistant_message.content, allowMulti);
       const alreadyShown = Math.max(1, streamBubbleCountRef.current);
-      if (activeIdRef.current === targetSessionId && splitParts.length > alreadyShown) {
+      // 고정 ON: 메시지가 화면에 올라오기 전에 자막 숨김(shown=0)을 먼저 건다.
+      // (loadMessages 뒤에 숨기면 전체 글이 잠깐 보였다 사라지는 깜빡임이 생긴다.)
+      const subtitleMode =
+        museVoiceEnabledRef.current &&
+        museVoiceAutoRef.current &&
+        !!cleanTextForSpeech(res.assistant_message.content);
+      if (subtitleMode) {
+        setRevealState(null);
+        setMuseSubtitle({ msgId: res.assistant_message.id, shown: 0 });
+      }
+      if (!subtitleMode && activeIdRef.current === targetSessionId && splitParts.length > alreadyShown) {
         setRevealState({
           msgId: res.assistant_message.id,
           visible: alreadyShown,
@@ -1325,7 +1710,10 @@ export function PersonaChatView({
       if (res.used_mcp && activeIdRef.current === targetSessionId) {
         void loadMemories(targetSessionId);
       }
-      if (ttsCfg.has_gemini_keys && autoVoice && res.assistant_message.content) {
+      if (subtitleMode) {
+        // 고정 토글 ON: 릴리 목소리와 글자 자막이 동시에 나온다.
+        void speakMuseVoice(res.assistant_message.content, res.assistant_message.id, true, res.voice_data_url);
+      } else if (ttsCfg.has_gemini_keys && autoVoice && res.assistant_message.content) {
         void speakText(res.assistant_message.content, res.assistant_message.id);
       }
     } catch (e) {
@@ -1386,6 +1774,12 @@ export function PersonaChatView({
         sessionId: activeSession.id,
         fromId: prevUser.id,
       });
+      // 재생성 시 삭제된 이전 답변이 Gemini 웹 문맥에 남지 않도록 chat_url 초기화
+      const resetSess = await invoke<PersonaSession>("persona_update_session", {
+        sessionId: activeSession.id,
+        patch: { clear_chat_url: true },
+      });
+      setSessions((prev) => prev.map((s) => (s.id === resetSess.id ? resetSess : s)));
       await loadMessages(activeSession.id);
       await sendTurn(prevUser.content);
     } catch (e) {
@@ -1418,11 +1812,14 @@ export function PersonaChatView({
   }
 
   const filteredSessions = useMemo(() => {
+    const rank = (s: PersonaSession) =>
+      s.persona_name === "찐여친" ? 0 : s.persona_name === "찐여친(뮤즈)" ? 1 : 2;
+    const ordered = [...sessions].sort((a, b) => rank(a) - rank(b));
     const q = sessionSearch.trim().toLowerCase();
-    if (!q) return sessions;
-    return sessions.filter(
+    if (!q) return ordered;
+    return ordered.filter(
       (s) =>
-        s.title.toLowerCase().includes(q) ||
+        cleanSessionTitle(s.title, s.persona_name).toLowerCase().includes(q) ||
         s.persona_name.toLowerCase().includes(q) ||
         s.persona_prompt.toLowerCase().includes(q)
     );
@@ -1611,11 +2008,20 @@ export function PersonaChatView({
                       value={customVoice}
                       onChange={(e) => setCustomVoice(e.target.value)}
                     >
-                      {voices.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.label.split(" ")[0]} ({v.gender})
-                        </option>
-                      ))}
+                      <optgroup label="여자 목소리">
+                        {voices.filter((v) => v.gender === "F").map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label.split(" ")[0]} ({v.gender})
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="남자 목소리">
+                        {voices.filter((v) => v.gender === "M").map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label.split(" ")[0]} ({v.gender})
+                          </option>
+                        ))}
+                      </optgroup>
                     </select>
                   </div>
                   <div className="persona-swatch-row">
@@ -1704,12 +2110,13 @@ export function PersonaChatView({
                       {armedDeleteId === s.id ? "삭제?" : "×"}
                     </button>
                   </div>
-                  <div className="persona-session-title">{s.title}</div>
+                  <div className="persona-session-title">{cleanSessionTitle(s.title, s.persona_name)}</div>
                 </div>
                 );
               })
             )}
           </div>
+          <PersonaSceneBox messages={messages} personaName={activeSession?.persona_name} aiSvgSrc={(() => { const last = messages[messages.length - 1]; return last && last.role === "assistant" && last.image_path && (last.image_path.toLowerCase().endsWith(".svg") || imageMap[last.image_path]?.startsWith("data:image/svg+xml")) && !failedImagePaths[last.image_path] ? imageMap[last.image_path] : undefined; })()} />
         </aside>
         <div
           className={`persona-resizer ${resizingSide === "drawer" ? "active" : ""}`}
@@ -1735,7 +2142,7 @@ export function PersonaChatView({
               화면 공유·음성 대화·장기 기억은 물론, MCP로 PC 제어와 냥자막 자막 작업까지 한 번에 처리합니다.
             </p>
             <div className="persona-welcome-actions">
-              {presets.slice(0, 6).map((p) => (
+              {presets.map((p) => (
                 <button
                   key={p.id}
                   className="btn persona-welcome-btn"
@@ -1769,7 +2176,7 @@ export function PersonaChatView({
                       title={`연결: ${activeSession.chat_url ? "Gemini 세션 연결됨" : "새 세션"} · 속도: ${activeSession.model_speed === "deep" ? "깊음" : activeSession.model_speed === "current" ? "기본" : "빠름"} · MCP: ${mcpStatus?.running ? `가동 중 (${mcpStatus.tools_count}개 도구)` : "꺼짐"}`}
                     />
                   </div>
-                  <div className="persona-header-sub">{activeSession.title}</div>
+                  <div className="persona-header-sub">{cleanSessionTitle(activeSession.title, activeSession.persona_name)}</div>
                 </div>
               </div>
 
@@ -1815,9 +2222,24 @@ export function PersonaChatView({
 
             <div className="persona-stage-body">
               <div className="persona-chat-col">
-                <div className="persona-messages">
+                <div
+                  className="persona-messages"
+                  ref={messagesScrollRef}
+                  onScroll={handleMessagesScroll}
+                  onLoadCapture={() => {
+                    if (stickToBottomRef.current) scrollChatToEnd("auto");
+                  }}
+                >
                   {messages.length <= 1 && !sending && (
                     <div className="persona-quick-starters">
+                      <button
+                        type="button"
+                        className="persona-starter-chip voice-pick-chip"
+                        onClick={() => setVoicePickerOpen(true)}
+                        title="첫 턴 시작 전에 목소리를 고르고 테스트로 들어보세요"
+                      >
+                        🎙️ 목소리 고르기 · {voices.find((v) => v.id === (activeSession.voice || editVoice))?.label ?? "기본 목소리"}
+                      </button>
                       {QUICK_STARTERS.map((q) => (
                         <button
                           key={q.label}
@@ -1852,11 +2274,20 @@ export function PersonaChatView({
                       revealState && revealState.msgId === m.id
                         ? revealState.visible
                         : allParts.length;
-                    const shownParts = allParts.slice(0, visibleLimit);
+                    const subtitleShown =
+                      museSubtitle && museSubtitle.msgId === m.id ? museSubtitle.shown : null;
+                    const shownParts =
+                      subtitleShown !== null
+                        ? [stripSceneTag(m.content).slice(0, subtitleShown)]
+                        : allParts.slice(0, visibleLimit);
                     const isRevealingMore =
                       revealState !== null &&
                       revealState.msgId === m.id &&
                       revealState.visible < revealState.total;
+                    const hasImage = Boolean(
+                      !isRevealingMore && m.image_path && imageMap[m.image_path] && !failedImagePaths[m.image_path],
+                    );
+                    const hasText = stripSceneTag(m.content).trim().length > 0 || subtitleShown !== null;
                     return (
                       <div
                         key={m.id}
@@ -1879,8 +2310,8 @@ export function PersonaChatView({
                           )}
                           <div className={`persona-bubble-stack${isMulti ? " multi" : ""}`}>
                             {shownParts.map((partText, pIdx) => {
+                              if (!hasText && hasImage) return null;
                               const isFirst = pIdx === 0;
-                              const isLast = pIdx === shownParts.length - 1;
                               return (
                                 <div
                                   key={pIdx}
@@ -1906,31 +2337,28 @@ export function PersonaChatView({
                                     </details>
                                   )}
 
-                                  <PersonaMarkdown
-                                    content={partText}
-                                    role={m.role}
-                                    onOpenUrl={(u) => void onOpenUrl(u)}
-                                    onCopy={handleCopyMessage}
-                                  />
-
-                                  {isLast && !isRevealingMore && m.image_path && imageMap[m.image_path] && (
-                                    <div className="persona-msg-img-wrap">
-                                      <img
-                                        src={imageMap[m.image_path]}
-                                        alt={m.image_tag ?? "persona-image"}
-                                        className="persona-msg-img"
-                                        onClick={() => setLightboxSrc(imageMap[m.image_path!])}
-                                      />
+                                  {subtitleShown !== null && !partText ? (
+                                    <TypingIndicator accent={accent} />
+                                  ) : subtitleShown !== null ? (
+                                    <div className="persona-subtitle-text">
+                                      {partText}
+                                      <span className="persona-subtitle-caret" aria-hidden="true" />
                                     </div>
+                                  ) : (
+                                    <PersonaMarkdown
+                                      content={partText}
+                                      role={m.role}
+                                      onOpenUrl={(u) => void onOpenUrl(u)}
+                                      onCopy={handleCopyMessage}
+                                    />
                                   )}
+
                                 </div>
                               );
                             })}
                             {isRevealingMore && (
                               <div className="persona-bubble assistant multi-part typing-mini">
-                                <span className="her-typing-dot" style={{ background: accent }} />
-                                <span className="her-typing-dot" style={{ background: accent }} />
-                                <span className="her-typing-dot" style={{ background: accent }} />
+                                <TypingIndicator accent={accent} />
                               </div>
                             )}
                           </div>
@@ -1947,10 +2375,48 @@ export function PersonaChatView({
                                   {speakingMsgId === m.id ? "⏹" : "🔊"}
                                 </button>
                               )}
+                              {museVoiceEnabled && !isUser && m.content && (
+                                <span className="muse-voice-pair">
+                                <button
+                                  type="button"
+                                  className={`persona-speak-btn muse-voice ${museVoiceState[m.id] ?? ""}`}
+                                  onClick={() => void speakMuseVoice(m.content, m.id)}
+                                  title={
+                                    museVoiceState[m.id] === "loading"
+                                      ? "릴리 목소리 받는 중…"
+                                      : museVoiceState[m.id] === "playing"
+                                        ? "재생 중지"
+                                        : "릴리 목소리로 듣기 (Muse, 잠깐 기다려요)"
+                                  }
+                                >
+                                  {museVoiceState[m.id] === "loading"
+                                    ? "⏳"
+                                    : museVoiceState[m.id] === "playing"
+                                      ? "⏹"
+                                      : museVoiceState[m.id] === "error"
+                                        ? "⚠️"
+                                        : "🎙️"}
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-pressed={museVoiceAuto}
+                                  className={`persona-speak-btn muse-voice-latch ${museVoiceAuto ? "latched" : ""}`}
+                                  onClick={toggleMuseVoiceAuto}
+                                  title={
+                                    museVoiceAuto
+                                      ? "릴리 목소리 고정 해제 (이후 답장은 글자만)"
+                                      : "꾹 눌러 고정: 이후 답장을 릴리 목소리+자막으로 자동 재생"
+                                  }
+                                >
+                                  <span className="muse-voice-latch-dot" aria-hidden="true" />
+                                  고정
+                                </button>
+                                </span>
+                              )}
                               <button
                                 type="button"
                                 className="persona-mini-act"
-                                onClick={() => handleCopyMessage(m.content, "메시지")}
+                                onClick={() => handleCopyMessage(isUser ? m.content : stripSceneTag(m.content), "메시지")}
                                 title="텍스트 복사"
                               >
                                 📋
@@ -1987,6 +2453,19 @@ export function PersonaChatView({
                               )}
                             </div>
                           </div>
+                          {hasImage && m.image_path && (
+                            <div
+                              className={`persona-bubble ${isUser ? "user" : "assistant"} persona-image-bubble`}
+                            >
+                              <img
+                                src={imageMap[m.image_path]}
+                                alt={m.image_tag ?? "persona-image"}
+                                className="persona-msg-img"
+                                onError={() => setFailedImagePaths((prev) => ({ ...prev, [m.image_path!]: true }))}
+                                onClick={() => setLightboxSrc(imageMap[m.image_path!])}
+                              />
+                            </div>
+                          )}
                         </div>
                       </div>
                     );
@@ -2010,8 +2489,14 @@ export function PersonaChatView({
                           const allowStreamMulti =
                             activeSession.reply_length === "tikitaka" ||
                             activeSession.reply_length === "short";
-                          const liveParts = stream?.partial_text
-                            ? splitTikitakaBubbles(stream.partial_text, allowStreamMulti)
+                          // 고정 ON: 음성과 자막이 동시에 나와야 하므로 스트리밍 글자는 숨긴다.
+                          const hideStreamText = museVoiceEnabled && museVoiceAuto;
+                          const liveText =
+                            stream?.partial_text && !hideStreamText
+                              ? stripSceneTag(stream.partial_text)
+                              : "";
+                          const liveParts = liveText
+                            ? splitTikitakaBubbles(liveText, allowStreamMulti)
                             : [];
                           if (liveParts.length > 1) {
                             return (
@@ -2062,10 +2547,10 @@ export function PersonaChatView({
                                   ))}
                                 </div>
                               )}
-                              {stream?.partial_text ? (
+                              {liveText ? (
                                 <div className="persona-stream-body">
                                   <PersonaMarkdown
-                                    content={stream.partial_text}
+                                    content={liveText}
                                     role="assistant"
                                     onOpenUrl={(u) => void onOpenUrl(u)}
                                     onCopy={handleCopyMessage}
@@ -2074,18 +2559,22 @@ export function PersonaChatView({
                                 </div>
                               ) : (
                                 <div className="persona-typing-row">
-                                  <span className="her-typing-dot" style={{ background: accent }} />
-                                  <span className="her-typing-dot" style={{ background: accent }} />
-                                  <span className="her-typing-dot" style={{ background: accent }} />
-                                  <span className="her-typing-label">
-                                    {stream?.status_label ||
-                                      `${josa(activeSession.persona_name, "이", "가")} 생각을 고르는 중…`}
-                                  </span>
+                                  <TypingIndicator
+                                    accent={accent}
+                                    label={
+                                      hideStreamText
+                                        ? "답장을 릴리 목소리로 준비 중…"
+                                        : stream?.status_label ||
+                                          `${josa(activeSession.persona_name, "이", "가")} 답장 쓰는 중…`
+                                    }
+                                  />
                                 </div>
                               )}
-                              <div className="persona-stream-foot">
-                                <span>{stream?.status_label || "응답 수신 중…"}</span>
-                              </div>
+                              {liveText && (
+                                <div className="persona-stream-foot">
+                                  <span>{stream?.status_label || "응답 수신 중…"}</span>
+                                </div>
+                              )}
                             </div>
                           );
                         })()}
@@ -2324,6 +2813,37 @@ export function PersonaChatView({
                               </span>
                             </button>
                           )}
+                          <button
+                            type="button"
+                            className={`persona-tool-item ${museVoiceEnabled ? "active" : ""}`}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              setMuseVoiceEnabled((v) => {
+                                const next = !v;
+                                try { window.localStorage.setItem("nyangsub_muse_voice", next ? "on" : "off"); } catch {}
+                                return next;
+                              });
+                            }}
+                          >
+                            <span className="persona-tool-ico">🎙️</span>
+                            <span className="persona-tool-txt">릴리 목소리 버튼 (Muse)</span>
+                            <span className={`persona-tool-pill ${museVoiceEnabled ? "on" : ""}`}>
+                              {museVoiceEnabled ? "ON" : "OFF"}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={museVoiceAuto}
+                            className={`persona-tool-item ${museVoiceAuto ? "active" : ""}`}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={toggleMuseVoiceAuto}
+                          >
+                            <span className="persona-tool-ico">📌</span>
+                            <span className="persona-tool-txt">릴리 목소리 고정 (자막 동시)</span>
+                            <span className={`persona-tool-pill ${museVoiceAuto ? "on" : ""}`}>
+                              {museVoiceAuto ? "ON" : "OFF"}
+                            </span>
+                          </button>
                         </div>
                       )}
                     </div>
@@ -2706,6 +3226,77 @@ export function PersonaChatView({
                           </div>
                         </div>
 
+                          <div className="persona-field">
+                            <label className="prop-label">🎙️ 캐릭터 목소리 (뮤즈 · MS)</label>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            style={{ marginBottom: 6 }}
+                            onClick={() => setVoicePickerOpen(true)}
+                          >
+                            🎙️ 목소리 고르기 · 테스트 듣기
+                          </button>
+                            <select
+                              className="select"
+                              value={editVoice}
+                              onChange={(e) => {
+                                setEditVoice(e.target.value);
+                                void saveSessionSettings({ voice: e.target.value }, true);
+                              }}
+                            >
+                              <optgroup label="여자 목소리">
+                                {voices.filter((v) => v.gender === "F").map((v) => (
+                                  <option key={v.id} value={v.id}>
+                                    {v.label} — {v.style}
+                                  </option>
+                                ))}
+                              </optgroup>
+                              <optgroup label="남자 목소리">
+                                {voices.filter((v) => v.gender === "M").map((v) => (
+                                  <option key={v.id} value={v.id}>
+                                    {v.label} — {v.style}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            </select>
+                          </div>
+
+                          <div className="persona-mini-row">
+                            <select
+                              className="select"
+                              style={{ flex: 1 }}
+                              value={editRate}
+                              onChange={(e) => {
+                                setEditRate(e.target.value);
+                                void saveSessionSettings({ voice_rate: e.target.value }, true);
+                              }}
+                            >
+                              <option value="-4%">속도 -4%</option>
+                              <option value="+0%">속도 기본</option>
+                              <option value="+3%">속도 +3%</option>
+                              <option value="+4%">속도 +4%</option>
+                              <option value="+5%">속도 +5%</option>
+                              <option value="+6%">속도 +6%</option>
+                              <option value="+10%">속도 +10%</option>
+                              {!["-4%", "+0%", "+3%", "+4%", "+5%", "+6%", "+10%"].includes(editRate) &&
+                                editRate && <option value={editRate}>속도 {editRate}</option>}
+                            </select>
+                            <button
+                              type="button"
+                              className="btn sm"
+                              onClick={() =>
+                                void speakText(
+                                  `안녕, 나는 ${activeSession.persona_name}이야. 이 목소리 어때?`,
+                                  undefined,
+                                  editVoice,
+                                  editRate
+                                )
+                              }
+                            >
+                              🔊 미리듣기
+                            </button>
+                          </div>
+
                         <div className="persona-mini-row">
                           <button
                             type="button"
@@ -2905,60 +3496,6 @@ export function PersonaChatView({
                               />
                               <span>무료 한도(429) 초과 시 2순위 MS Neural TTS 자동 폴백</span>
                             </label>
-
-                            <div className="persona-field">
-                              <label className="prop-label">캐릭터 음성 · 2순위 MS 보이스</label>
-                              <select
-                                className="select"
-                                value={editVoice}
-                                onChange={(e) => {
-                                  setEditVoice(e.target.value);
-                                  void saveSessionSettings({ voice: e.target.value }, true);
-                                }}
-                              >
-                                {voices.map((v) => (
-                                  <option key={v.id} value={v.id}>
-                                    {v.label} — {v.style}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-
-                            <div className="persona-mini-row">
-                              <select
-                                className="select"
-                                style={{ flex: 1 }}
-                                value={editRate}
-                                onChange={(e) => {
-                                  setEditRate(e.target.value);
-                                  void saveSessionSettings({ voice_rate: e.target.value }, true);
-                                }}
-                              >
-                                <option value="-4%">속도 -4%</option>
-                                <option value="+0%">속도 기본</option>
-                                <option value="+3%">속도 +3%</option>
-                                <option value="+4%">속도 +4%</option>
-                                <option value="+5%">속도 +5%</option>
-                                <option value="+6%">속도 +6%</option>
-                                <option value="+10%">속도 +10%</option>
-                                {!["-4%", "+0%", "+3%", "+4%", "+5%", "+6%", "+10%"].includes(editRate) &&
-                                  editRate && <option value={editRate}>속도 {editRate}</option>}
-                              </select>
-                              <button
-                                type="button"
-                                className="btn sm"
-                                onClick={() =>
-                                  void speakText(
-                                    `안녕, 나는 ${activeSession.persona_name}이야. 이 목소리 어때?`,
-                                    undefined,
-                                    editVoice,
-                                    editRate
-                                  )
-                                }
-                              >
-                                🔊 미리듣기
-                              </button>
-                            </div>
                           </div>
                         </details>
 
@@ -3163,9 +3700,53 @@ export function PersonaChatView({
         )}
       </section>
 
+      {voicePickerOpen && activeSession && (
+        <div className="persona-voice-picker-backdrop" onClick={() => setVoicePickerOpen(false)}>
+          <div className="persona-voice-picker" onClick={(e) => e.stopPropagation()}>
+            <div className="persona-voice-picker-head">
+              <b>🎙️ {activeSession.persona_name} 목소리 고르기</b>
+              <button type="button" className="btn sm" onClick={() => setVoicePickerOpen(false)}>닫기</button>
+            </div>
+            <p className="persona-voice-picker-hint">▶ 테스트로 들어보고, 마음에 드는 목소리를 선택하세요. 선택하면 바로 저장돼요.</p>
+            {(["F", "M"] as const).map((g) => (
+              <div key={g}>
+                <div className="persona-voice-picker-group">{g === "F" ? "여자 목소리" : "남자 목소리"}</div>
+                {voices.filter((v) => v.gender === g).map((v) => {
+                  const selected = (activeSession.voice || editVoice) === v.id;
+                  return (
+                    <div key={v.id} className={`persona-voice-row ${selected ? "selected" : ""}`}>
+                      <div className="persona-voice-row-txt">
+                        <b>{v.label}</b>
+                        <span>{v.style}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={voiceTestId === v.id}
+                        onClick={() => void testVoice(v)}
+                      >
+                        {voiceTestId === v.id ? "재생 중…" : "▶ 테스트"}
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn sm ${selected ? "primary" : ""}`}
+                        disabled={selected}
+                        onClick={() => chooseVoice(v.id)}
+                      >
+                        {selected ? "선택됨" : "선택"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {lightboxSrc && (
         <div className="persona-lightbox" onClick={() => setLightboxSrc(null)}>
-          <img src={lightboxSrc} alt="확대 이미지" />
+          <img src={lightboxSrc} onError={() => setLightboxSrc(null)} alt="확대 이미지" />
         </div>
       )}
     </div>

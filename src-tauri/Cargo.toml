@@ -1,6 +1,6 @@
 [package]
 name = "nyangsub"
-version = "0.7.23"
+version = "0.7.29"
 description = "냥자막 - Gemini Spark 자막 스튜디오"
 authors = ["byus"]
 edition = "2021"
@@ -55,3 +55,8 @@ ureq = { version = "2", features = ["json"] }
 opt-level = "s"
 lto = true
 strip = true
+
+# Dev mode speed: incremental compile + lighter debuginfo (release profile unchanged)
+[profile.dev]
+incremental = true
+debug = 1

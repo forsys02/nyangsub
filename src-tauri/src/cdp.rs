@@ -139,6 +139,7 @@ impl Cdp {
 
     /// 사람처럼 한 글자씩 keyDown → char → keyUp 으로 입력한다.
     /// (자동완성·슬래시 메뉴처럼 key 이벤트에 반응하는 UI 용)
+    #[allow(dead_code)]
     pub async fn type_text(&mut self, text: &str) -> anyhow::Result<()> {
         for ch in text.chars() {
             let (key, code, vk): (String, String, i64) = match ch {

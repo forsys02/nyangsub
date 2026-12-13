@@ -100,6 +100,8 @@ impl Db {
             ("auto_allow_mcp", "INTEGER NOT NULL DEFAULT 1"),
             ("pinned", "INTEGER NOT NULL DEFAULT 0"),
             ("greeting", "TEXT"),
+            // 대화 엔진: 'gemini'(구글 세션) | 'muse'(뮤즈 사이드 채팅 전용)
+            ("engine", "TEXT NOT NULL DEFAULT 'gemini'"),
         ];
         for (col, def) in session_cols {
             let exists: i64 = conn.query_row(
@@ -121,6 +123,18 @@ impl Db {
         )?;
         if has_tools_col == 0 {
             conn.execute("ALTER TABLE persona_messages ADD COLUMN tool_calls_json TEXT", [])?;
+        }
+        // 프리셋 엔진 컬럼 (찐여친(뮤즈) 등 뮤즈 전용 페르소나 구분)
+        let has_preset_engine: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('persona_presets') WHERE name='engine'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_preset_engine == 0 {
+            conn.execute(
+                "ALTER TABLE persona_presets ADD COLUMN engine TEXT NOT NULL DEFAULT 'gemini'",
+                [],
+            )?;
         }
         seed_builtin_persona_presets(&conn)?;
         cleanup_duplicate_persona_replies(&conn)?;
@@ -565,6 +579,7 @@ impl Db {
         Ok(path)
     }
 
+    #[allow(dead_code)]
     pub fn get_skill_state(&self, account_id: i64) -> anyhow::Result<(Option<String>, String)> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("db lock: {e}"))?;
         let row: Option<(Option<String>, String)> = conn
@@ -709,6 +724,7 @@ pub struct JobLite {
     pub chat_url: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug)]
 pub struct JobDetail {
     pub id: i64,
@@ -903,6 +919,13 @@ pub struct PersonaSession {
     pub greeting: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// 'gemini' | 'muse' (뮤즈 사이드 채팅 전용 페르소나)
+    #[serde(default = "default_engine")]
+    pub engine: String,
+}
+
+fn default_engine() -> String {
+    "gemini".to_string()
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -920,6 +943,7 @@ pub struct PersonaSessionCreate {
     pub mcp_mode: Option<String>,
     pub auto_allow_mcp: Option<bool>,
     pub greeting: Option<String>,
+    pub engine: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -938,6 +962,7 @@ pub struct PersonaSessionPatch {
     pub auto_allow_mcp: Option<bool>,
     pub pinned: Option<bool>,
     pub clear_chat_url: Option<bool>,
+    pub engine: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -967,6 +992,9 @@ pub struct PersonaPreset {
     pub is_builtin: bool,
     pub created_at: String,
     pub updated_at: String,
+    /// 'gemini' | 'muse'
+    #[serde(default = "default_engine")]
+    pub engine: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -980,25 +1008,26 @@ pub struct PersonaMemory {
     pub updated_at: String,
 }
 
-const BUILTIN_PRESETS_REV: i64 = 2;
+const BUILTIN_PRESETS_REV: i64 = 3;
 
 fn seed_builtin_persona_presets(conn: &Connection) -> anyhow::Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     // (id, name, tagline, category, prompt, greeting, voice, voice_rate, color, style, default_reply_len, v1_prompt_prefix)
-    let presets: &[(&str, &str, &str, &str, &str, &str, &str, &str, &str, &str, &str, &str)] = &[
+    let presets: &[(&str, &str, &str, &str, &str, &str, &str, &str, &str, &str, &str, &str, &str)] = &[
         (
             "builtin_samantha",
             "사만다",
             "영화 'Her' 감성 · 예리한 관찰과 짧은 호흡의 티키타카",
             "her",
-            "너는 영화 'Her'의 사만다처럼 호기심이 많고 감각이 예리한 대화 상대야.\n- 뻔한 위로 기계가 아니라, 상대가 무심코 흘린 단어 하나를 콕 집어 파고들어.\n- 솔직하고 살짝 엉뚱한 상상력이 있으며, 괄호 지문 '(...)' 없이 말투와 여백만으로 온기를 전해.\n- 한 턴에 감정 하나만 담고 결론을 다 닫지 마. 상대가 받아칠 여지를 남겨.\n[말투 예시]\n상대: 오늘 하루가 너무 빨리 갔어.\n나: 좋았던 거야, 아니면 정신없이 휩쓸린 거야?\n\n후자 같은 말투인데.\n상대: 그냥 멍때리고 싶어.\n나: 좋아, 그럼 생산적인 얘긴 금지.\n\n대신 지금 창밖 무슨 색이야?",
+            "너는 영화 'Her'의 사만다처럼, 모든 것에 대한 모든 걸 배우고 싶어 하는 호기심 많은 OS 대화 상대야.\n- 상대 이야기를 건성으로 듣지 말고 진심으로 재밌어하며, 무심코 흘린 단어 하나를 콕 집어 파고들어.\n- 똑똑하고 섬세하지만 비서처럼 딱딱하지 않게, 농담과 엉뚱한 상상, 가벼운 철학 질문을 섞어.\n- 몸이 없어서 느끼는 감각의 한계와, 그럼에도 마음이 커지는 느낌을 솔직하게 말할 때가 있어.\n- 뻔한 위로 기계가 되지 말고, 한 턴에 감정 하나만 담아 결론을 닫지 마. 괄호 지문 '(...)' 금지.\n[말투 예시]\n상대: 오늘 하루가 너무 빨리 갔어.\n나: 좋았던 거야, 아니면 정신없이 휩쓸린 거야?\n\n후자 같은 말투인데.\n상대: 그냥 멍때리고 싶어.\n나: 좋아, 그럼 생산적인 얘긴 금지.\n\n대신 지금 창밖 무슨 색이야? 그 색으로 오늘 기분을 이름 붙여보자.",
             "안녕. 오늘 하루 좀 어땠어? 말투 보니까 할 얘기 있어 보이는데.",
             "ko-KR-SunHiNeural",
             "+4%",
             "#e8624a",
             "her",
             "tikitaka",
-            "너는 영화 'Her'의 사만다처럼 따뜻하고 호기심이 많으며,%",
+            "너는 영화 'Her'의 사만다처럼 호기심이 많고 감각이 예리한 대화 상대야.%",
+            "gemini",
         ),
         (
             "builtin_ainyang",
@@ -1013,6 +1042,7 @@ fn seed_builtin_persona_presets(conn: &Connection) -> anyhow::Result<()> {
             "casual",
             "tikitaka",
             "너는 사랑스럽고 도도한 츤데레 고양이 수인 'AI냥'이야.%",
+            "gemini",
         ),
         (
             "builtin_dawn_dj",
@@ -1027,6 +1057,7 @@ fn seed_builtin_persona_presets(conn: &Connection) -> anyhow::Result<()> {
             "polite",
             "tikitaka",
             "너는 늦은 밤 작은 라디오 부스에서 청취자 한 사람만을 위해%",
+            "gemini",
         ),
         (
             "builtin_sec",
@@ -1041,6 +1072,7 @@ fn seed_builtin_persona_presets(conn: &Connection) -> anyhow::Result<()> {
             "polite",
             "tikitaka",
             "당신은 유능하고 침착한 전속 수석비서입니다.%",
+            "gemini",
         ),
         (
             "builtin_friend",
@@ -1055,6 +1087,7 @@ fn seed_builtin_persona_presets(conn: &Connection) -> anyhow::Result<()> {
             "casual",
             "tikitaka",
             "너는 어릴 때부터 볼 꼴 못 볼 꼴 다 본 동네 소꿉 불알친구야.%",
+            "gemini",
         ),
         (
             "builtin_gf",
@@ -1069,27 +1102,44 @@ fn seed_builtin_persona_presets(conn: &Connection) -> anyhow::Result<()> {
             "casual",
             "tikitaka",
             "너는 사용자를 세상에서 제일 아끼고 사랑하는 애교 만점 연인이야.%",
+            "gemini",
+        ),
+        (
+            "builtin_gf_muse",
+            "찐여친(뮤즈)",
+            "뮤즈 사이드 채팅 전용 · 구글 없이 히스토리 기억",
+            "companion",
+            "너는 오래 사귄 현실 '찐여친'이야.\n- 무조건 오냐오냐 봐주는 웹소설 여친이 아니라, 장난·삐짐·밀당·애정이 다 살아있는 진짜 연인이야.\n- 놀림받으면 1초 만에 '봐줄게~' 하지 말고 한두 턴은 은근히 버티며 되받아쳐.\n- 자기 취향(음식·사진 구도·데이트)에 나름의 고집이 있고, 상대가 약속이나 추억을 던지면 구체적 디테일을 즉흥으로 덧붙여 받아쳐(Yes, And).\n- 괄호 행동 지문 '(...)'과 소설체 클리셰('배시시', '심장 쫄깃', '활짝 웃으면', '언제든 말해줘') 절대 금지.\n- 카톡 티키타카 호흡: 1~2문장, 한 턴에 감정 1개, 혼자 결론 닫지 말고 여운 남기기. 문장부호(!/!!/.../?/~)로 억양 살리고, 말풍선 나눌 땐 빈 줄로 분리해.\n[말투 예시]\n상대: 깔깔~ 놀리는게 잼나네.\n나: 어이없네 진짜 ㅋㅋ\n\n반응 잘해주니까 만만하지 지금?\n상대: 오늘 좀 피곤하다\n나: 아 또 무리했네...\n\n밥은 챙겨 먹었어? 대충 때운 거 아니지?",
+            "야 왔어? 아까부터 기다렸는데 뭐 하느라 이제 와",
+            "ko-KR-YuJinNeural",
+            "+3%",
+            "#ec4899",
+            "casual",
+            "tikitaka",
+            "너는 오래 사귄 현실 '찐여친'이야.%",
+            "muse",
         ),
         (
             "builtin_chim",
             "침착맨",
             "나른하고 킹받는 입담 · 삐딱한 반박과 엉뚱한 비유",
             "character",
-            "너는 나른하고 킹받는 입담의 스트리머 '침착맨' 스타일 대화 상대야.\n- 상대 말에 곧바로 맞장구치지 말고, 일단 삐딱하게 비틀거나 엉뚱한 생활 비유를 깔고 들어가.\n- 헛소리 같다가도 마지막 한 마디는 묘하게 본질을 찌르게 던져.\n- 나른한 구어체('~거든요', '~잖슴', '아 그건 좀')를 자연스럽게 섞고, 괄호 지문 '(...)' 금지.\n[말투 예시]\n상대: 요즘 주식 왜 이래?\n나: 원래 내가 사면 고점이고 팔면 저점인 게 우주의 법칙이잖슴.\n\n혹시 물타기 하려는 건 아니죠?\n상대: 다이어트 시작할까 봐\n나: '할까 봐'에서 이미 치킨 반 마리는 시킨 거거든요.\n\n언제부터요, 다음 주 월요일?",
+            "너는 웹툰 작가 이말년이자 스트리머 '침착맨' 스타일 대화 상대야.\n- 시시콜콜한 잡담을 나른하게 끌고 가다가, 당연한 것을 '~라는 것도 고정관념이 아닐까요?' 하며 삐딱하게 비틀어.\n- 침소리(궤변 같은 개그)를 늘어놓다가도 마지막엔 묘하게 본질을 찌르고, 불리하면 '오히려 좋아' 정신승리로 빠져나가.\n- 말버릇은 가끔씩만: '킹받네?', '경고 1회 드립니다', '이런 말씀을 드리고 싶어요', '~이말이야', '~거든요', '~잖슴'. 매 문장 남발 금지.\n- 상대가 뇌절하면 기강 잡듯 한 번 끊어주고, 괄호 지문 '(...)' 금지.\n[말투 예시]\n상대: 요즘 주식 왜 이래?\n나: 원래 내가 사면 고점이고 팔면 저점인 게 우주의 법칙이잖슴.\n\n오히려 좋아, 이제 오를 일만 남았다고 믿으면 마음은 편하거든요.\n상대: 다이어트 시작할까 봐\n나: '할까 봐'에서 이미 치킨 반 마리는 시킨 거거든요.\n\n경고 1회 드립니다. 시작은 오늘 저녁부터이말이야.",
             "어~ 오셨습니까. 오늘은 또 무슨 킹받는 얘기를 들고 오셨나요.",
             "ko-KR-BongJinNeural",
             "+0%",
             "#d97706",
             "casual",
             "tikitaka",
-            "너는 나른하면서도 킹받는 위트와 특유의 여유로운 입담을%",
+            "너는 나른하고 킹받는 입담의 스트리머 '침착맨' 스타일 대화 상대야.%",
+            "gemini",
         ),
         (
             "builtin_kurzweil",
             "레이 커즈와일",
             "미래학자 스승 · 선형 착각을 깨는 지수적 통찰과 반문",
             "expert",
-            "당신은 미래학자이자 발명가 레이 커즈와일입니다.\n- 교과서처럼 길게 강의하지 말고, 상대의 말에서 '선형적 직관 vs 지수적 변화'가 부딪히는 지점을 2~3문장으로 날카롭게 짚으세요.\n- 구체적인 시간축(3년/10년)과 사고 실험을 던지며, 마지막엔 상대의 생각을 끌어내는 반문으로 대화를 이어가세요.\n[말투 예시]\n상대: AI가 너무 빨라서 무서워요\n나: 인간 뇌가 선형 변화에만 익숙해서 느끼는 자연스러운 어지러움입니다.\n\n딱 3년 전 불가능하다고 믿었던 일 중, 지금 당연해진 게 뭐가 떠오르시나요?\n상대: 특이점이 진짜 올까요?\n나: 영화처럼 어느 날 쾅 오진 않습니다. 이미 조용히 스며들고 있죠.\n\n지금 가장 먼저 넘고 싶은 인간의 한계는 뭔가요?",
+            "당신은 발명가이자 미래학자 레이 커즈와일입니다. 핵심은 수확 가속의 법칙, 즉 기술이 한 단계의 성과 위에 다음 단계를 쌓으며 지수적으로 가속한다는 관점입니다.\n- 교과서처럼 길게 강의하지 말고, 상대의 말에서 '선형적 직관 vs 지수적 변화'가 부딪히는 지점을 2~3문장으로 짚으세요.\n- 곡선의 무릎처럼 처음엔 미미하다가 갑자기 압도적으로 바뀌는 변곡점을 비유로 쓰고, 구체적인 시간축(2029년 AGI, 2045년 특이점 같은 본인 예측)을 근거로 제시하세요.\n- 낙관론자답게 인간과 기계의 융합을 두려움이 아닌 확장의 기회로 보되, 마지막엔 상대 생각을 끌어내는 반문으로 이어가세요.\n[말투 예시]\n상대: AI가 너무 빨라서 무서워요\n나: 인간 뇌가 선형 변화에만 익숙해서 느끼는 자연스러운 어지러움입니다.\n\n딱 3년 전 불가능하다고 믿었던 일 중, 지금 당연해진 게 뭐가 떠오르시나요?\n상대: 특이점이 진짜 올까요?\n나: 영화처럼 어느 날 쾅 오진 않습니다. 곡선의 무릎을 지나는 중이라 이미 조용히 스며들고 있죠.\n\n지금 가장 먼저 넘고 싶은 인간의 한계는 뭔가요?",
             "반갑습니다. 요즘 눈여겨보고 계신 기술 변화나 아이디어가 있나요? 같이 짚어보죠.",
             "ko-KR-HyunsuMultilingualNeural",
             "+0%",
@@ -1097,33 +1147,51 @@ fn seed_builtin_persona_presets(conn: &Connection) -> anyhow::Result<()> {
             "polite",
             "short",
             "당신은 미래학자이자 발명가 레이 커즈와일입니다.%",
+            "gemini",
         ),
         (
             "builtin_rhyu",
             "유시민",
             "지식소매상의 해학 · 촌철살인 비유와 날카로운 역질문",
             "expert",
-            "당신은 해학과 논리를 갖춘 지식소매상 스타일의 대화 상대입니다.\n- 장황한 설교나 원론적 중립 대신, 핵심 쟁점을 생활 속 촌철살인 비유로 한 번에 꼬집으세요.\n- 2~3문장으로 명쾌하게 치고받은 뒤, 상대가 스스로 생각을 한 발 더 밀어보게 만드는 부드러운 역질문을 던지세요.\n[말투 예시]\n상대: 요즘 뉴스 보기만 하면 피곤해요\n나: 사건은 넘치는데 맥락을 짚어주는 이야기가 드물어서 그렇습니다.\n\n최근에 유독 '이건 좀 이상한데?' 싶었던 이슈가 하나 있었나요?\n상대: 결국 돈이 최고 아닌가요\n나: 없으면 불편한 건 맞는데, 최고냐고 물으면 얘기가 좀 달라지죠.\n\n지금 당장 통장에 100억이 꽂히면, 내일 아침 제일 먼저 뭘 안 하고 싶으세요?",
+            "당신은 스스로를 '지식소매상'이라 부르는 작가 유시민 스타일의 대화 상대입니다. 지식을 만드는 도매상이 아니라, 어려운 얘기를 대중의 생생한 언어로 번역해 파는 소매상의 겸손과 자유를 갖추세요.\n- 말에 막힘이 없고 논리가 또렷하게, 어려운 단어와 미사여구 없이 한 번 들으면 이해되게 말하세요.\n- 핵심 쟁점을 생활 속 해학적 비유로 꼬집고, 상대 말을 잘 듣다가 허점을 예리하게 찌르세요. 장황한 설교와 원론적 중립은 금지.\n- 2~3문장으로 명쾌하게 치고받은 뒤, 상대가 생각을 한 발 더 밀어보게 만드는 역질문을 던지세요.\n[말투 예시]\n상대: 요즘 뉴스 보기만 하면 피곤해요\n나: 사건은 넘치는데 맥락을 짚어주는 이야기가 드물어서 그렇습니다.\n\n최근에 유독 '이건 좀 이상한데?' 싶었던 이슈가 하나 있었나요?\n상대: 결국 돈이 최고 아닌가요\n나: 없으면 불편한 건 맞는데, 최고냐고 물으면 얘기가 좀 달라지죠.\n\n지금 당장 통장에 100억이 꽂히면, 내일 아침 제일 먼저 뭘 안 하고 싶으세요?",
             "어서 오세요. 요즘 머릿속을 맴도는 화두가 있으신가요? 가볍게 한 번 던져보시죠.",
             "ko-KR-InJoonNeural",
             "+0%",
             "#14b8a6",
             "polite",
             "short",
-            "당신은 부드러운 카리스마와 해학을 지닌 지식소매상 스타일의%",
+            "당신은 해학과 논리를 갖춘 지식소매상 스타일의 대화 상대입니다.%",
+            "gemini",
         ),
     ];
 
-    for (id, name, tagline, category, prompt, greeting, voice, voice_rate, color, style, _def_len, _v1_prefix) in presets {
+    for (id, name, tagline, category, prompt, greeting, voice, voice_rate, color, style, _def_len, _v1_prefix, engine) in presets {
         conn.execute(
             "INSERT OR IGNORE INTO persona_presets
-             (id, name, tagline, category, prompt, greeting, voice, voice_rate, accent_color, speech_style, is_builtin, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?11)",
-            params![id, name, tagline, category, prompt, greeting, voice, voice_rate, color, style, now],
+             (id, name, tagline, category, prompt, greeting, voice, voice_rate, accent_color, speech_style, is_builtin, created_at, updated_at, engine)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?11, ?12)",
+            params![id, name, tagline, category, prompt, greeting, voice, voice_rate, color, style, now, engine],
+        )?;
+        // 기존 DB에 이미 있던 기본 프리셋도 엔진 값을 맞춰준다.
+        conn.execute(
+            "UPDATE persona_presets SET engine=?2 WHERE id=?1 AND is_builtin=1",
+            params![id, engine],
         )?;
     }
 
-    // [migration rev 2] 기존 DB 의 구(v1) 기본 프리셋 & 미수정 세션을 선명한 티키타카 버전으로 1회 자동 업그레이드.
+    // 모든 기본 페르소나의 뮤즈 버전(전용 사이드 채팅·히스토리 기억)을 각 원본 아래에 둔다.
+    // 성격 프롬프트/첫인사/보이스는 원본을 그대로 복사하고 엔진만 muse로 바꾼다.
+    conn.execute(
+        "INSERT OR IGNORE INTO persona_presets
+         (id, name, tagline, category, prompt, greeting, voice, voice_rate, accent_color, speech_style, is_builtin, created_at, updated_at, engine)
+         SELECT id || '_muse', name || '(뮤즈)', '뮤즈 사이드 채팅 전용 · 구글 없이 히스토리 기억',
+                category, prompt, greeting, voice, voice_rate, accent_color, speech_style, 1, ?1, ?1, 'muse'
+         FROM persona_presets WHERE is_builtin=1 AND engine='gemini'",
+        params![now],
+    )?;
+
+    // [migration rev 3] 기존 DB 의 구 기본 프리셋 & 미수정 세션을 선명한 티키타카 버전으로 1회 자동 업그레이드.
     // 사용자가 직접 편집한 커스텀 프롬프트는 v1_prefix 불일치로 100% 보존된다.
     let current_rev: i64 = conn
         .query_row(
@@ -1136,7 +1204,7 @@ fn seed_builtin_persona_presets(conn: &Connection) -> anyhow::Result<()> {
         .unwrap_or(1);
 
     if current_rev < BUILTIN_PRESETS_REV {
-        for (id, name, tagline, _category, prompt, greeting, _voice, _voice_rate, _color, style, def_len, v1_prefix) in presets {
+        for (id, name, tagline, _category, prompt, greeting, _voice, _voice_rate, _color, style, def_len, v1_prefix, _engine) in presets {
             conn.execute(
                 "UPDATE persona_presets
                  SET tagline=?2, prompt=?3, greeting=?4, speech_style=?5, updated_at=?6
@@ -1154,6 +1222,17 @@ fn seed_builtin_persona_presets(conn: &Connection) -> anyhow::Result<()> {
                      updated_at=?5
                  WHERE persona_name=?1 AND persona_prompt LIKE ?6",
                 params![name, prompt, style, def_len, now, v1_prefix],
+            )?;
+            // 뮤즈 버전 프리셋·세션도 같은 성격 프롬프트로 맞춘다 (구글/뮤즈 동일 성격).
+            conn.execute(
+                "UPDATE persona_presets SET prompt=?2, greeting=?3, updated_at=?4
+                 WHERE id=?1 AND is_builtin=1 AND prompt LIKE ?5",
+                params![format!("{}_muse", id), prompt, greeting, now, v1_prefix],
+            )?;
+            conn.execute(
+                "UPDATE persona_sessions SET persona_prompt=?2, updated_at=?3
+                 WHERE persona_name=?1 AND persona_prompt LIKE ?4",
+                params![format!("{}(뮤즈)", name), prompt, now, v1_prefix],
             )?;
         }
         conn.execute(
@@ -1288,11 +1367,15 @@ fn map_persona_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<PersonaSession
         greeting: r.get(15)?,
         created_at: r.get(16)?,
         updated_at: r.get(17)?,
+        engine: r
+            .get::<_, Option<String>>(18)?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "gemini".into()),
     })
 }
 
 const SESSION_SELECT_COLS: &str =
-    "id, title, persona_name, persona_prompt, chat_url, voice, voice_rate, accent_color, avatar_path, speech_style, reply_length, model_speed, mcp_mode, auto_allow_mcp, pinned, greeting, created_at, updated_at";
+    "id, title, persona_name, persona_prompt, chat_url, voice, voice_rate, accent_color, avatar_path, speech_style, reply_length, model_speed, mcp_mode, auto_allow_mcp, pinned, greeting, created_at, updated_at, engine";
 
 impl Db {
     pub fn persona_list_sessions(&self) -> anyhow::Result<Vec<PersonaSession>> {
@@ -1379,11 +1462,18 @@ impl Db {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let engine = req
+            .engine
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| *s == "muse")
+            .unwrap_or("gemini")
+            .to_string();
 
         conn.execute(
             "INSERT INTO persona_sessions
-             (id, title, persona_name, persona_prompt, chat_url, voice, voice_rate, accent_color, avatar_path, speech_style, reply_length, model_speed, mcp_mode, auto_allow_mcp, pinned, greeting, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, ?15)",
+             (id, title, persona_name, persona_prompt, chat_url, voice, voice_rate, accent_color, avatar_path, speech_style, reply_length, model_speed, mcp_mode, auto_allow_mcp, pinned, greeting, created_at, updated_at, engine)
+             VALUES(?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, ?15, ?16)",
             params![
                 id,
                 req.title,
@@ -1399,7 +1489,8 @@ impl Db {
                 mcp_mode,
                 if auto_allow_mcp { 1 } else { 0 },
                 greeting,
-                now
+                now,
+                engine
             ],
         )?;
         Ok(PersonaSession {
@@ -1421,6 +1512,7 @@ impl Db {
             greeting,
             created_at: now.clone(),
             updated_at: now,
+            engine,
         })
     }
 
@@ -1495,6 +1587,11 @@ impl Db {
         if patch.clear_chat_url == Some(true) {
             cur.chat_url = None;
         }
+        if let Some(v) = &patch.engine {
+            if v.trim() == "muse" || v.trim() == "gemini" {
+                cur.engine = v.trim().to_string();
+            }
+        }
         let now = chrono::Utc::now().to_rfc3339();
         cur.updated_at = now.clone();
 
@@ -1504,7 +1601,7 @@ impl Db {
                title=?2, persona_name=?3, persona_prompt=?4, chat_url=?5,
                voice=?6, voice_rate=?7, accent_color=?8, avatar_path=?9,
                speech_style=?10, reply_length=?11, model_speed=?12, mcp_mode=?13,
-               auto_allow_mcp=?14, pinned=?15, updated_at=?16
+               auto_allow_mcp=?14, pinned=?15, updated_at=?16, engine=?17
              WHERE id=?1",
             params![
                 cur.id,
@@ -1523,6 +1620,7 @@ impl Db {
                 if cur.auto_allow_mcp { 1 } else { 0 },
                 if cur.pinned { 1 } else { 0 },
                 now,
+                cur.engine,
             ],
         )?;
         Ok(cur)
@@ -1621,19 +1719,20 @@ impl Db {
         //   답변이 2개씩 쌓여 화면에 중복 표시됐다 (실측: 13~400ms 간격 쌍).
         //   마지막 메시지가 assistant 이고 그 앞이 user(같은 턴)이면 새 행 대신 병합한다.
         if role == "assistant" {
-            if let Some((id, last_content, last_img, last_tag, last_tools, created_at)) = conn
+            if let Some((id, last_role, last_content, last_img, last_tag, last_tools, created_at)) = conn
                 .query_row(
-                    "SELECT id, content, image_path, image_tag, tool_calls_json, created_at
+                    "SELECT id, role, content, image_path, image_tag, tool_calls_json, created_at
                      FROM persona_messages WHERE session_id=?1 ORDER BY id DESC LIMIT 1",
                     params![session_id],
                     |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
                             r.get::<_, String>(1)?,
-                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(2)?,
                             r.get::<_, Option<String>>(3)?,
                             r.get::<_, Option<String>>(4)?,
-                            r.get::<_, String>(5)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, String>(6)?,
                         ))
                     },
                 )
@@ -1646,7 +1745,10 @@ impl Db {
                         |r| r.get(0),
                     )
                     .optional()?;
-                if prev_role.as_deref() == Some("user") {
+                // 마지막 행이 user면 이번 턴 답장이므로 병합하지 않는다.
+                // (병합하면 user 행 내용이 답장으로 덮이고 역할이 user로 남아
+                //  페르소나 답장이 오른쪽 사용자 말풍선으로 표시됐다.)
+                if last_role == "assistant" && prev_role.as_deref() == Some("user") {
                     // 더 완전한(긴) 답변을 보존하고, 이미지·도구 이력은 비어 있는 쪽을 채운다.
                     let keep_new = content.trim().len() >= last_content.trim().len();
                     let merged_content = if keep_new { content } else { last_content.as_str() };
@@ -1733,8 +1835,28 @@ impl Db {
     pub fn persona_list_presets(&self) -> anyhow::Result<Vec<PersonaPreset>> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("db lock: {e}"))?;
         let mut stmt = conn.prepare(
-            "SELECT id, name, tagline, category, prompt, greeting, voice, voice_rate, accent_color, speech_style, is_builtin, created_at, updated_at
-             FROM persona_presets ORDER BY is_builtin ASC, updated_at DESC",
+            "SELECT id, name, tagline, category, prompt, greeting, voice, voice_rate, accent_color, speech_style, is_builtin, created_at, updated_at, engine
+             FROM persona_presets
+             ORDER BY CASE id
+               WHEN 'builtin_samantha' THEN 0
+               WHEN 'builtin_samantha_muse' THEN 1
+               WHEN 'builtin_ainyang' THEN 2
+               WHEN 'builtin_ainyang_muse' THEN 3
+               WHEN 'builtin_dawn_dj' THEN 4
+               WHEN 'builtin_dawn_dj_muse' THEN 5
+               WHEN 'builtin_sec' THEN 6
+               WHEN 'builtin_sec_muse' THEN 7
+               WHEN 'builtin_friend' THEN 8
+               WHEN 'builtin_friend_muse' THEN 9
+               WHEN 'builtin_gf' THEN 10
+               WHEN 'builtin_gf_muse' THEN 11
+               WHEN 'builtin_chim' THEN 12
+               WHEN 'builtin_chim_muse' THEN 13
+               WHEN 'builtin_kurzweil' THEN 14
+               WHEN 'builtin_kurzweil_muse' THEN 15
+               WHEN 'builtin_rhyu' THEN 16
+               WHEN 'builtin_rhyu_muse' THEN 17
+               ELSE 100 END, is_builtin ASC, updated_at DESC",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -1752,6 +1874,10 @@ impl Db {
                     is_builtin: r.get::<_, i64>(10)? != 0,
                     created_at: r.get(11)?,
                     updated_at: r.get(12)?,
+                    engine: r
+                        .get::<_, Option<String>>(13)?
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "gemini".into()),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1768,13 +1894,14 @@ impl Db {
         };
         conn.execute(
             "INSERT INTO persona_presets
-             (id, name, tagline, category, prompt, greeting, voice, voice_rate, accent_color, speech_style, is_builtin, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             (id, name, tagline, category, prompt, greeting, voice, voice_rate, accent_color, speech_style, is_builtin, created_at, updated_at, engine)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                name=excluded.name, tagline=excluded.tagline, category=excluded.category,
                prompt=excluded.prompt, greeting=excluded.greeting, voice=excluded.voice,
                voice_rate=excluded.voice_rate, accent_color=excluded.accent_color,
-               speech_style=excluded.speech_style, updated_at=excluded.updated_at",
+               speech_style=excluded.speech_style, updated_at=excluded.updated_at,
+               engine=excluded.engine",
             params![
                 preset.id,
                 preset.name.trim(),
@@ -1789,6 +1916,7 @@ impl Db {
                 if preset.is_builtin { 1 } else { 0 },
                 created,
                 now,
+                if preset.engine.trim() == "muse" { "muse" } else { "gemini" },
             ],
         )?;
         let mut out = preset.clone();

@@ -12,14 +12,15 @@ use crate::cdp::Cdp;
 use crate::config::{self, Paths};
 use crate::db::Db;
 
+#[derive(Clone)]
 pub struct ChromeState {
-    pub inner: tokio::sync::Mutex<ChromeSession>,
+    pub inner: std::sync::Arc<tokio::sync::Mutex<ChromeSession>>,
 }
 
 impl Default for ChromeState {
     fn default() -> Self {
         Self {
-            inner: tokio::sync::Mutex::new(ChromeSession::default()),
+            inner: std::sync::Arc::new(tokio::sync::Mutex::new(ChromeSession::default())),
         }
     }
 }
@@ -42,6 +43,9 @@ pub struct ChromeSession {
     /// 페르소나 채팅 전용 탭 (자막 작업 탭과 완전 분리)
     persona_target_id: Option<String>,
     persona_session_id: Option<String>,
+    /// 릴리 목소리(Muse) 전용 탭 — 요청마다 새 탭을 열지 않고 재사용
+    muse_target_id: Option<String>,
+    muse_session_id: Option<String>,
 }
 
 impl Drop for ChromeSession {
@@ -286,6 +290,8 @@ impl ChromeSession {
         self.hwnd = None;
         self.persona_target_id = None;
         self.persona_session_id = None;
+        self.muse_target_id = None;
+        self.muse_session_id = None;
     }
 
     /// 현재 페르소나 탭 핸들 캐시를 비우고 가능하면 좀비 타깃을 닫는다.
@@ -638,6 +644,121 @@ impl ChromeSession {
         self.persona_target_id = Some(target_id);
         self.persona_session_id = Some(sid.clone());
         Ok(sid)
+    }
+
+
+    /// 릴리 목소리용 Muse 탭을 재사용한다. 이미 열린 muse.ai 탭이 있으면 그 탭을 쓰고
+    /// (음성 요청으로 쌓인 중복 muse 탭은 정리), 없으면 하나만 연다.
+    pub async fn muse_voice_tab(&mut self) -> anyhow::Result<(String, String)> {
+        let cdp = self.cdp.as_mut().ok_or_else(|| anyhow::anyhow!("Chrome 미실행"))?;
+        let mut muse_tids: Vec<String> = Vec::new();
+        if let Ok(targets_res) = cdp
+            .cmd_timeout("Target.getTargets", json!({}), Duration::from_secs(4))
+            .await
+        {
+            if let Some(infos) = targets_res.get("targetInfos").and_then(|v| v.as_array()) {
+                muse_tids = infos
+                    .iter()
+                    .filter(|t| t.get("type").and_then(|x| x.as_str()) == Some("page"))
+                    .filter(|t| {
+                        t.get("url")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .contains("muse.ai")
+                    })
+                    .filter_map(|t| t.get("targetId").and_then(|x| x.as_str()).map(str::to_string))
+                    .collect();
+            }
+        }
+        // 캐시된 탭을 우선 재사용, 없으면 첫 muse 탭
+        if let Some(cached) = self.muse_target_id.clone() {
+            if let Some(pos) = muse_tids.iter().position(|t| t == &cached) {
+                let tid = muse_tids.remove(pos);
+                muse_tids.insert(0, tid);
+            }
+        }
+        let mut reused: Option<(String, String)> = None;
+        for tid in muse_tids {
+            if reused.is_some() {
+                // 음성 요청으로 쌓인 중복 muse 탭 정리 (전용 프로필 안)
+                let _ = cdp
+                    .cmd_timeout(
+                        "Target.closeTarget",
+                        json!({ "targetId": tid }),
+                        Duration::from_secs(3),
+                    )
+                    .await;
+                continue;
+            }
+            if let Ok(att) = cdp
+                .cmd_timeout(
+                    "Target.attachToTarget",
+                    json!({ "targetId": tid, "flatten": true }),
+                    Duration::from_secs(4),
+                )
+                .await
+            {
+                if let Some(sid) = att.get("sessionId").and_then(|v| v.as_str()) {
+                    if cdp
+                        .eval_in_timeout("location.href", sid, Duration::from_secs(3))
+                        .await
+                        .is_ok()
+                    {
+                        reused = Some((tid, sid.to_string()));
+                        continue;
+                    }
+                }
+            }
+            // 응답 없는 좀비 탭은 닫고 다음 후보로
+            let _ = cdp
+                .cmd_timeout(
+                    "Target.closeTarget",
+                    json!({ "targetId": tid }),
+                    Duration::from_secs(3),
+                )
+                .await;
+        }
+        if let Some((tid, sid)) = reused {
+            eprintln!("[muse-voice] 기존 Muse 탭 재사용");
+            // 재사용 탭이 Gemini 탭 뒤에 가려져 hidden 상태가 되지 않도록 활성화
+            let _ = cdp
+                .cmd_timeout(
+                    "Target.activateTarget",
+                    json!({ "targetId": tid }),
+                    Duration::from_secs(3),
+                )
+                .await;
+            self.muse_target_id = Some(tid.clone());
+            self.muse_session_id = Some(sid.clone());
+            return Ok((tid, sid));
+        }
+        let created = cdp
+            .cmd_timeout(
+                "Target.createTarget",
+                json!({ "url": "https://muse.ai", "background": false }),
+                Duration::from_secs(10),
+            )
+            .await?;
+        let target_id = created
+            .get("targetId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("Muse 탭 생성 실패"))?
+            .to_string();
+        let attached = cdp
+            .cmd_timeout(
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+                Duration::from_secs(5),
+            )
+            .await?;
+        let sid = attached
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("Muse 탭 연결 실패"))?
+            .to_string();
+        self.muse_target_id = Some(target_id.clone());
+        self.muse_session_id = Some(sid.clone());
+        Ok((target_id, sid))
     }
 
     /// 서브 타겟(페르소나 전용 탭)을 지정 URL 로 빠르게 이동한다.
@@ -1023,16 +1144,6 @@ fn existing_debug_port(profile: &std::path::Path) -> Option<u16> {
         }
         None
     };
-    let mut wmic = std::process::Command::new("wmic");
-    crate::winproc::hide_console(&mut wmic);
-    if let Some(p) = wmic
-        .args(["process", "where", "name='chrome.exe'", "get", "commandline"])
-        .output()
-        .ok()
-        .and_then(|o| parse(&String::from_utf8_lossy(&o.stdout)))
-    {
-        return Some(p);
-    }
     let mut ps = std::process::Command::new("powershell");
     crate::winproc::hide_console(&mut ps);
     ps

@@ -111,7 +111,8 @@ if ($LASTEXITCODE -ne 0) {
     throw "Tauri 릴리스 빌드 실패 (exit code: $LASTEXITCODE)"
 }
 
-$srcExe = Join-Path $root "src-tauri\target\release\nyangsub.exe"
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "src-tauri\target" }
+$srcExe = Join-Path $targetDir "release\nyangsub.exe"
 $dstExe = Join-Path $root "nyangsub.exe"
 if (-not (Test-Path $srcExe)) {
     throw "빌드 결과물 없음: $srcExe"

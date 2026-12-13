@@ -352,30 +352,36 @@ pub fn load_tls_config(cert_path: &Path, key_path: &Path) -> anyhow::Result<Arc<
     Ok(Arc::new(cfg))
 }
 
-/// CORS 헤더를 모든 응답에 부착한다 (OPTIONS 프리플라이트 포함).
+/// CORS 헤더를 MCP 프로토콜/OAuth 엔드포인트에 부착한다 (관리용 `/cua/*` 및 대시보드는 제외).
 async fn cors_middleware(req: Request<Body>, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let allow_cors = !path.starts_with("/cua/")
+        && path != "/index.html"
+        && !(req.method() == Method::GET && path == "/");
     let mut resp = if req.method() == Method::OPTIONS {
         StatusCode::OK.into_response()
     } else {
         next.run(req).await
     };
-    let h = resp.headers_mut();
-    h.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    h.insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, OPTIONS, HEAD, PUT, DELETE"),
-    );
-    h.insert(
-        header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("*"),
-    );
-    h.insert(
-        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("*, Mcp-Session-Id"),
-    );
+    if allow_cors {
+        let h = resp.headers_mut();
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, OPTIONS, HEAD, PUT, DELETE"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("*"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("*, Mcp-Session-Id"),
+        );
+    }
     resp
 }
 
@@ -1343,7 +1349,9 @@ async fn handle_dashboard(
 input{width:100%;padding:10px;border-radius:6px;border:1px solid #475569;background:#090d16;color:#fff;box-sizing:border-box;margin:14px 0;font-family:monospace}
 button{width:100%;padding:10px;background:#ef4444;color:#fff;border:none;border-radius:6px;font-weight:bold;cursor:pointer}</style>
 </head><body><div class="card"><h2>🔒 접근 권한 없음 (401)</h2><p style="color:#94a3b8">보안 인증 토큰을 입력하세요.</p>
-<form method="GET" action="/"><input type="password" name="token" placeholder="보안 토큰 입력..." required autofocus><button type="submit">🔐 인증 열기</button></form></div></body></html>"#),
+<form id="authForm"><input id="tokInput" type="password" placeholder="보안 토큰 입력..." required autofocus><button type="submit">🔐 인증 열기</button></form>
+<p id="errMsg" style="color:#f87171;font-size:0.85rem;display:none;margin-top:10px">토큰이 올바르지 않습니다.</p>
+<script>document.getElementById('authForm').addEventListener('submit',async function(e){e.preventDefault();const t=document.getElementById('tokInput').value;const r=await fetch('/',{headers:{'Authorization':'Bearer '+t}});if(r.ok){const h=await r.text();document.open();document.write(h);document.close();}else{document.getElementById('errMsg').style.display='block';}});</script></div></body></html>"#),
         )
             .into_response();
         if let Ok(v) = HeaderValue::from_str(&st.www_auth_value(&headers)) {
